@@ -239,7 +239,7 @@ fn checked_relative(path: &str) -> Result<&str> {
     Ok(path)
 }
 
-fn file_hash(path: &Path) -> Result<String> {
+pub fn file_hash(path: &Path) -> Result<String> {
     let mut source =
         fs::File::open(path).with_context(|| format!("Cannot hash {}", path.display()))?;
     let mut hash = Sha256::new();

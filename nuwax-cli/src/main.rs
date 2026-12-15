@@ -138,6 +138,15 @@ async fn main() {
         return;
     }
 
+    // `pkg-registry` 命令特殊处理：离线包私服的安装/启停/校验，不依赖 CliApp / 业务数据库
+    if let Commands::PkgRegistry(pkg_cmd) = cli.command {
+        if let Err(e) = nuwax_cli::run_pkg_registry(pkg_cmd).await {
+            error!("❌ pkg-registry failed: {error}", error = format_error(&e));
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // 🚀 特殊处理：AutoUpgradeDeploy 命令需要优先检查CLI版本更新（在任何数据库初始化之前）
     // 但 offline-deploy 是离线命令，跳过 CLI 版本检查
     if let Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::OfflineDeploy { .. }) =

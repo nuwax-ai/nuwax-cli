@@ -1195,7 +1195,7 @@ impl Selection {
 /// Archive names use forward slashes, before conversion to a native PathBuf.
 /// Windows PathBuf displays legitimate separators as backslashes, so checking
 /// its complete display string would reject every nested package entry.
-fn validate_archive_entry_name(raw: &[u8]) -> Result<()> {
+pub(crate) fn validate_archive_entry_name(raw: &[u8]) -> Result<()> {
     if raw.iter().any(|byte| matches!(byte, b'\\' | b':' | b'\0')) {
         anyhow::bail!("Unsafe package archive entry name");
     }
@@ -1279,7 +1279,7 @@ fn remove_empty_tree(path: &Path, removed: &mut Vec<(PathBuf, fs::Permissions)>)
     Ok(())
 }
 
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

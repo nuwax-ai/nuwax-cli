@@ -721,3 +721,63 @@ pub mod device_info {
             .join(FINGERPRINT_FILE_NAME)
     }
 }
+
+/// 离线包私服（npm/PyPI）相关路径常量
+///
+/// 私服是**独立 compose 项目**，目录与主平台 `docker/` 同级但互相独立
+/// （放在 `docker/` 外面，避免被平台打包/清理逻辑扫到）。
+pub mod pkg_registry {
+    use std::path::{Path, PathBuf};
+
+    /// 私服工作目录名（与 `docker/` 同级）
+    pub const DIR_NAME: &str = "docker-packages-registry";
+
+    /// 离线交付 compose 文件名（自包含，不依赖 compose.sh / versions.mk）
+    pub const COMPOSE_FILE_NAME: &str = "docker-compose.offline.yml";
+
+    /// 离线交付环境变量文件名
+    pub const ENV_FILE_NAME: &str = ".env.offline";
+
+    /// 数据目录名（verdaccio / devpi 的 bind mount）
+    pub const DATA_DIR_NAME: &str = "data";
+
+    /// 镜像 tar 目录名（离线 bundle 解包后）
+    pub const IMAGES_DIR_NAME: &str = "images";
+
+    /// 私服 compose project 名（与主平台 `docker` 项目解耦）
+    pub const PROJECT_NAME: &str = "packages-registry";
+
+    /// 解包暂存目录前缀（与目标 data 同盘，保证 rename 原子）
+    pub const STAGING_PREFIX: &str = ".pkg-registry-staging-";
+
+    /// 替换前旧数据备份目录前缀（失败回滚用）
+    pub const BACKUP_PREFIX: &str = ".pkg-registry-backup-";
+
+    /// 客户私有 npm scope（数据更新时不得被预置包覆盖）
+    pub const PRIVATE_NPM_SCOPE: &str = "@nuwax";
+
+    /// 获取私服工作目录（相对当前工作目录，沿用 docker/ 的相对路径约定）
+    pub fn get_dir_path() -> PathBuf {
+        Path::new(".").join(DIR_NAME)
+    }
+
+    /// 获取离线 compose 文件路径
+    pub fn get_compose_file_path() -> PathBuf {
+        get_dir_path().join(COMPOSE_FILE_NAME)
+    }
+
+    /// 获取离线环境变量文件路径
+    pub fn get_env_file_path() -> PathBuf {
+        get_dir_path().join(ENV_FILE_NAME)
+    }
+
+    /// 获取数据目录路径
+    pub fn get_data_dir_path() -> PathBuf {
+        get_dir_path().join(DATA_DIR_NAME)
+    }
+
+    /// 获取镜像 tar 目录路径
+    pub fn get_images_dir_path() -> PathBuf {
+        get_dir_path().join(IMAGES_DIR_NAME)
+    }
+}

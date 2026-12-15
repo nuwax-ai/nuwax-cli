@@ -13,6 +13,7 @@ pub mod error;
 pub mod health_check;
 pub mod image_loader;
 pub mod manager;
+pub mod pkg_registry;
 pub mod port_manager;
 pub mod registry_images;
 pub mod script_permissions;

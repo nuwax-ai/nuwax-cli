@@ -12,6 +12,7 @@ pub mod env_manager;
 pub mod env_merge;
 pub(crate) mod legacy_schema;
 pub mod package_replace;
+pub mod pkg_registry_bundle;
 
 // 重新导出匹配器模块
 // pub use matcher::*;

@@ -1,0 +1,547 @@
+//! 离线包私服 bundle 的校验 / 解包 / 完整性 / 私有包合并。
+//!
+//! bundle 结构（`.tar.gz`）：
+//! ```text
+//! manifest.json
+//! images/verdaccio-6.tar
+//! images/devpi-6.20.3.tar
+//! src/...            # docker-packages-registry 全量（compose / config / images/devpi）
+//! data/verdaccio/... # 预置缓存
+//! data/devpi/...
+//! ```
+//! 旁路文件：`<bundle>.sha256`（必须）；`<bundle>.manifest.json`（可选，仅便于预览）。
+//!
+//! 设计要点（方案 §18.4）：
+//! - **tar 解包保留文件 mode**：devpi 的 `.nodeinfo` 是 `0600 root`，普通 cp/rsync 会静默丢失，
+//!   导致 devpi 启动失败（`contains no devpi-server data`）。
+//! - **完整性校验**：devpi 必须含 `.nodeinfo` / `.serverversion` / `.sqlite` / `+files`。
+//! - **私有包保护**：合并旧 data 时保留 `@nuwax/*`，不被预置包覆盖。
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use tracing::{info, warn};
+
+use super::contains_unsafe_component;
+use super::package_replace::{set_mode, validate_archive_entry_name};
+
+/// 当前支持的 manifest schema 版本
+pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleImage {
+    /// 镜像引用（如 `verdaccio/verdaccio:6`）
+    pub image: String,
+    /// 相对 bundle 根的 tar 路径（如 `images/verdaccio-6.tar`）
+    pub tar: String,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BundlePackages {
+    #[serde(default)]
+    pub npm: u32,
+    #[serde(default)]
+    pub pypi: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleManifest {
+    pub schema_version: u32,
+    pub bundle_version: String,
+    pub arch: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub data_rev: String,
+    #[serde(default)]
+    pub images: Vec<BundleImage>,
+    /// devpi 镜像内 `/usr/local/bin/entrypoint.sh` 的 sha256；非空时安装时强制自检
+    #[serde(default)]
+    pub devpi_entrypoint_sha256: String,
+    #[serde(default)]
+    pub packages: BundlePackages,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DataCounts {
+    pub npm_packages: usize,
+    pub devpi_files: usize,
+    pub devpi_wheels: usize,
+}
+
+/// `<bundle>.sha256` 旁路文件路径
+pub fn sidecar_sha256_path(bundle: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", bundle.display()))
+}
+
+/// 校验 bundle 的 sha256 旁路文件。成功返回实际哈希。
+pub fn verify_sha256(bundle: &Path) -> Result<String> {
+    if !bundle.is_file() {
+        bail!("bundle 不存在: {}", bundle.display());
+    }
+    let sidecar = sidecar_sha256_path(bundle);
+    if !sidecar.is_file() {
+        bail!(
+            "缺少 sha256 校验文件: {}\n  （应与 bundle 同目录、同名加 .sha256 后缀）",
+            sidecar.display()
+        );
+    }
+    let content = fs::read_to_string(&sidecar)
+        .with_context(|| format!("读取 sha256 文件失败: {}", sidecar.display()))?;
+    let expected = content
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("sha256 文件格式非法: {}", sidecar.display());
+    }
+    let actual = client_core::backup_release::file_hash(bundle)
+        .with_context(|| format!("计算 sha256 失败: {}", bundle.display()))?;
+    if actual != expected {
+        bail!(
+            "bundle 校验失败: sha256 不匹配\n  期望: {expected}\n  实际: {actual}\n  文件: {}",
+            bundle.display()
+        );
+    }
+    Ok(actual)
+}
+
+/// 把归档内路径规范化为相对路径；拒绝 `..` / 绝对路径 / 前缀。
+fn normalize_relative(path: &Path) -> Result<PathBuf> {
+    if contains_unsafe_component(path) {
+        bail!("Unsafe bundle path: {}", path.display());
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(name) => out.push(name),
+            _ => bail!("Unsafe bundle path component: {}", path.display()),
+        }
+    }
+    Ok(out)
+}
+
+/// 从归档中读取 `manifest.json`（不依赖任何旁路文件）。
+pub fn read_manifest_from_archive(bundle: &Path) -> Result<BundleManifest> {
+    let file =
+        File::open(bundle).with_context(|| format!("无法打开 bundle: {}", bundle.display()))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        validate_archive_entry_name(&entry.path_bytes())?;
+        let path = entry.path()?.into_owned();
+        let rel = normalize_relative(&path)?;
+        if rel.as_os_str() == "manifest.json" {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            let manifest: BundleManifest =
+                serde_json::from_slice(&buf).context("bundle 内 manifest.json 解析失败")?;
+            if manifest.schema_version != BUNDLE_SCHEMA_VERSION {
+                bail!(
+                    "不支持的 manifest schema_version={}（当前仅支持 {}）",
+                    manifest.schema_version,
+                    BUNDLE_SCHEMA_VERSION
+                );
+            }
+            return Ok(manifest);
+        }
+    }
+    bail!("bundle 内缺少 manifest.json: {}", bundle.display())
+}
+
+/// 解包 bundle 到目标目录（**保留文件 mode**；拒绝链接/特殊文件）。
+pub fn extract_bundle(bundle: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest).with_context(|| format!("创建暂存目录失败: {}", dest.display()))?;
+    let file =
+        File::open(bundle).with_context(|| format!("无法打开 bundle: {}", bundle.display()))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+
+    let mut file_count = 0usize;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        validate_archive_entry_name(&entry.path_bytes())?;
+        let path = entry.path()?.into_owned();
+        let rel = normalize_relative(&path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            bail!("bundle 内不允许链接文件: {}", path.display());
+        }
+        let out_path = dest.join(&rel);
+        if kind.is_dir() {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if !kind.is_file() {
+            bail!("bundle 内不允许特殊文件: {}", path.display());
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mode = entry.header().mode().unwrap_or(0o644);
+        let mut out = File::create(&out_path)
+            .with_context(|| format!("创建文件失败: {}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut out)?;
+        drop(out);
+        set_mode(&out_path, mode)?;
+        file_count += 1;
+    }
+    info!(
+        "bundle 解包完成: {} 个文件 -> {}",
+        file_count,
+        dest.display()
+    );
+    Ok(())
+}
+
+/// 校验数据目录完整性（devpi 必需文件 + verdaccio data 目录）。
+pub fn check_data_integrity(data_dir: &Path) -> Result<DataCounts> {
+    let devpi = data_dir.join("devpi");
+    for name in [".nodeinfo", ".serverversion", ".sqlite"] {
+        let p = devpi.join(name);
+        if !p.is_file() {
+            bail!(
+                "devpi 数据不完整: 缺少 {}（devpi 启动必需文件）",
+                p.display()
+            );
+        }
+    }
+    let files_dir = devpi.join("+files");
+    if !files_dir.is_dir() {
+        bail!("devpi 数据不完整: 缺少目录 {}", files_dir.display());
+    }
+    let verd = data_dir.join("verdaccio").join("data");
+    if !verd.is_dir() {
+        bail!("verdaccio 数据不完整: 缺少目录 {}", verd.display());
+    }
+
+    let mut counts = DataCounts::default();
+    counts.npm_packages = count_npm_packages(&verd)?;
+    counts.devpi_files = count_files(&files_dir)?;
+    counts.devpi_wheels = count_npm_packages_like_wheels(&files_dir);
+    Ok(counts)
+}
+
+fn count_files(dir: &Path) -> Result<usize> {
+    let mut n = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                stack.push(entry.path());
+            } else if ty.is_file() {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// devpi `+files/` 里以 `.whl` 结尾的文件数（仅用于提示，非强校验）
+fn count_npm_packages_like_wheels(dir: &Path) -> usize {
+    let mut n = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "whl") {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// 统计 verdaccio `data/` 下已缓存的包数（含 `@scope/pkg` 两层结构）
+fn count_npm_packages(data: &Path) -> Result<usize> {
+    let mut n = 0usize;
+    for entry in fs::read_dir(data)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if name.starts_with('@') {
+            for sub in fs::read_dir(&path)? {
+                let sub = sub?;
+                if sub.file_type()?.is_dir() {
+                    n += 1;
+                }
+            }
+        } else {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// 递归复制目录（保留文件权限 —— `fs::copy` 在 unix 上会复制 mode）。
+pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("创建目录失败: {}", dst.display()))?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ty.is_file() {
+            fs::copy(&from, &to)
+                .with_context(|| format!("复制失败: {} -> {}", from.display(), to.display()))?;
+        } else if ty.is_symlink() {
+            warn!("跳过符号链接: {}", from.display());
+        }
+    }
+    Ok(())
+}
+
+/// 合并旧数据里的客户私有 npm 包（`@nuwax/*`）到新的 staging 数据。
+/// 仅补回新数据里缺失的包，不覆盖预置数据。
+pub fn merge_private_packages(
+    old_data: &Path,
+    new_data: &Path,
+    scope: &str,
+) -> Result<Vec<String>> {
+    let src_scope = old_data.join("verdaccio").join("data").join(scope);
+    if !src_scope.is_dir() {
+        return Ok(Vec::new());
+    }
+    let dst_scope = new_data.join("verdaccio").join("data").join(scope);
+    fs::create_dir_all(&dst_scope)?;
+    let mut restored = Vec::new();
+    for entry in fs::read_dir(&src_scope)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let dst = dst_scope.join(&name);
+        if dst.exists() {
+            continue;
+        }
+        copy_dir_recursive(&path, &dst)?;
+        restored.push(name.to_string_lossy().to_string());
+    }
+    Ok(restored)
+}
+
+/// 把 bundle 的 `src/` 树写入安装根目录（跳过 `data/`；已存在的 `.env.offline` 不覆盖）。
+pub fn copy_src_tree(src: &Path, root: &Path) -> Result<Vec<String>> {
+    if !src.is_dir() {
+        bail!("bundle 缺少 src/ 目录");
+    }
+    let mut written = Vec::new();
+    copy_src_entries(src, root, &mut written)?;
+    Ok(written)
+}
+
+fn copy_src_entries(src: &Path, dst: &Path, written: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            // 数据目录由专门的 data/ 流程管理，不从 src 拷贝
+            if name == "data" {
+                continue;
+            }
+            fs::create_dir_all(&to)?;
+            copy_src_entries(&from, &to, written)?;
+        } else if ty.is_file() {
+            // 保留客户已改过的离线配置（端口/密码）
+            if name == ".env.offline" && to.exists() {
+                warn!("保留已有配置（不覆盖）: {}", to.display());
+                continue;
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&from, &to)
+                .with_context(|| format!("写入失败: {} -> {}", from.display(), to.display()))?;
+            written.push(to.display().to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 构造一个最小合法的 devpi/verdaccio 数据目录
+    fn make_data(root: &Path) {
+        let devpi = root.join("devpi");
+        fs::create_dir_all(devpi.join("+files")).unwrap();
+        for name in [".nodeinfo", ".serverversion", ".sqlite"] {
+            fs::write(devpi.join(name), b"x").unwrap();
+        }
+        let verd = root.join("verdaccio").join("data");
+        fs::create_dir_all(verd.join("is-odd")).unwrap();
+        fs::write(verd.join("is-odd").join("package.json"), b"{}").unwrap();
+        fs::create_dir_all(verd.join("@nuwax")).unwrap();
+    }
+
+    #[test]
+    fn integrity_ok_and_counts() {
+        let tmp = std::env::temp_dir().join("prego-int-ok");
+        let _ = fs::remove_dir_all(&tmp);
+        make_data(&tmp);
+        let counts = check_data_integrity(&tmp).unwrap();
+        assert_eq!(counts.npm_packages, 1);
+        assert_eq!(counts.devpi_files, 0);
+    }
+
+    #[test]
+    fn integrity_rejects_missing_nodeinfo() {
+        let tmp = std::env::temp_dir().join("prego-int-missing");
+        let _ = fs::remove_dir_all(&tmp);
+        make_data(&tmp);
+        fs::remove_file(tmp.join("devpi").join(".nodeinfo")).unwrap();
+        let err = check_data_integrity(&tmp).unwrap_err().to_string();
+        assert!(err.contains(".nodeinfo"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn merge_private_packages_restores_only_missing() {
+        let old = std::env::temp_dir().join("prego-merge-old");
+        let new = std::env::temp_dir().join("prego-merge-new");
+        let _ = fs::remove_dir_all(&old);
+        let _ = fs::remove_dir_all(&new);
+        make_data(&old);
+        make_data(&new);
+        // old 里放一个客户私有包
+        let pkg = old
+            .join("verdaccio")
+            .join("data")
+            .join("@nuwax")
+            .join("verify-pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            b"{\"name\":\"@nuwax/verify-pkg\"}",
+        )
+        .unwrap();
+        let restored = merge_private_packages(&old, &new, "@nuwax").unwrap();
+        assert_eq!(restored, vec!["verify-pkg".to_string()]);
+        assert!(
+            new.join("verdaccio")
+                .join("data")
+                .join("@nuwax")
+                .join("verify-pkg")
+                .exists()
+        );
+    }
+
+    /// 用 tar 打包再解包，确认文件 mode 被保留（.nodeinfo 0600）
+    #[test]
+    fn extract_preserves_file_mode() {
+        let dir = std::env::temp_dir().join("prego-tar-mode");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        let secret = dir.join("a").join(".nodeinfo");
+        fs::write(&secret, b"secret").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let bundle_path = dir.join("b.tar.gz");
+        {
+            let f = File::create(&bundle_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            builder.append_dir_all("a", dir.join("a")).unwrap();
+            builder.finish().unwrap();
+        }
+
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        extract_bundle(&bundle_path, &out).unwrap();
+        let extracted = out.join("a").join(".nodeinfo");
+        assert!(extracted.is_file());
+        assert_eq!(fs::read(&extracted).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "mode not preserved: {mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_rejects_parent_dir_entry() {
+        // 手工构造一个含 ../ 的 tar.gz
+        let dir = std::env::temp_dir().join("prego-tar-evil");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bundle_path = dir.join("evil.tar.gz");
+        {
+            let f = File::create(&bundle_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            // tar crate 的 set_path 会规范化；用 set_path 写 ../x 可能被拒，所以直接写字节名
+            let data = b"x";
+            let mut h = header;
+            {
+                let bytes = h.as_old_mut().name.as_mut();
+                bytes[..6].copy_from_slice(b"../x\0\0");
+            }
+            // 需要重算校验和
+            h.set_cksum();
+            builder.append(&h, &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let r = extract_bundle(&bundle_path, &out);
+        assert!(r.is_err(), "expected unsafe path rejection");
+    }
+
+    #[test]
+    fn sha256_sidecar_roundtrip() {
+        let dir = std::env::temp_dir().join("prego-sha");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.tar.gz");
+        {
+            let mut fh = File::create(&f).unwrap();
+            fh.write_all(b"hello").unwrap();
+        }
+        let hash = client_core::backup_release::file_hash(&f).unwrap();
+        fs::write(sidecar_sha256_path(&f), format!("{hash}  x.tar.gz\n")).unwrap();
+        let actual = verify_sha256(&f).unwrap();
+        assert_eq!(actual, hash);
+        // 篡改后必须报错
+        fs::write(&f, b"tampered").unwrap();
+        assert!(verify_sha256(&f).is_err());
+    }
+}

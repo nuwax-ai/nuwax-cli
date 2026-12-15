@@ -7,6 +7,7 @@ pub mod device_info;
 pub mod diff_sql;
 pub mod docker_service;
 pub mod ducker;
+pub mod pkg_registry;
 pub mod status;
 pub mod update;
 
@@ -42,3 +43,6 @@ pub use diff_sql::run_diff_sql;
 
 // Device info commands
 pub use device_info::run_device_info;
+
+// Package registry commands (offline, no DB dependency — dispatched in main.rs)
+pub use pkg_registry::run_pkg_registry;

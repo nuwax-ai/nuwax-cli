@@ -215,6 +215,52 @@ pub enum CacheCommand {
     },
 }
 
+/// Package registry (npm / PyPI) offline deployment commands
+///
+/// Naming note: avoids `registry` (already used for the Docker image registry
+/// / slim channel, see `AutoUpgradeDeployCommand::RegistryDeploy`).
+#[derive(Subcommand, Debug)]
+pub enum PkgRegistryCommand {
+    /// Install from an offline bundle (images + compose source + data)
+    Install {
+        /// Path to the packages-registry bundle (.tar.gz)
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Registry mode: offline (default, zero egress) or online (upstream fallback)
+        #[arg(long, value_parser = ["offline", "online"])]
+        mode: Option<String>,
+        /// Force overwrite (reserved)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Update an existing installation from a new bundle (keeps private packages)
+    Update {
+        /// Path to the packages-registry bundle (.tar.gz)
+        #[arg(long)]
+        bundle: PathBuf,
+    },
+    /// Show package registry service status
+    Status,
+    /// Start package registry services
+    Start,
+    /// Stop package registry services (data kept)
+    Stop,
+    /// Restart package registry services
+    Restart,
+    /// Verify an installed registry or a bundle file
+    Verify {
+        /// Verify the given bundle instead of the installed registry
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+    },
+    /// Stop and remove registry containers (optionally delete data)
+    Uninstall {
+        /// Also delete the data directory (cached packages are lost)
+        #[arg(long)]
+        purge_data: bool,
+    },
+}
+
 /// Nuwax CLI - Docker service management and upgrade tool
 #[derive(Parser)]
 #[command(name = "nuwax-cli")]
@@ -340,6 +386,10 @@ pub enum Commands {
         #[arg(long)]
         refresh: bool,
     },
+
+    /// Offline package registry (npm / PyPI) deployment
+    #[command(subcommand)]
+    PkgRegistry(PkgRegistryCommand),
 }
 
 #[cfg(test)]
