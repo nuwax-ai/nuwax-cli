@@ -238,6 +238,10 @@ pub enum PkgRegistryCommand {
         /// Path to the packages-registry bundle (.tar.gz)
         #[arg(long)]
         bundle: PathBuf,
+        /// Only replace cached data (skip image load / compose source rewrite / .env changes).
+        /// Also implied when the bundle has no images (data-only bundle).
+        #[arg(long)]
+        data_only: bool,
     },
     /// Show package registry service status
     Status,

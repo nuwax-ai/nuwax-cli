@@ -11,7 +11,7 @@
 use anyhow::{Context, Result, bail};
 use client_core::constants::pkg_registry as consts;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
@@ -28,8 +28,10 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             bundle,
             mode,
             force,
-        } => install(&bundle, mode.as_deref(), force).await,
-        PkgRegistryCommand::Update { bundle } => install(&bundle, None, true).await,
+        } => install(&bundle, mode.as_deref(), force, false).await,
+        PkgRegistryCommand::Update { bundle, data_only } => {
+            install(&bundle, None, true, data_only).await
+        }
         PkgRegistryCommand::Status => status().await,
         PkgRegistryCommand::Start => start().await,
         PkgRegistryCommand::Stop => stop().await,
@@ -90,7 +92,12 @@ fn now_marker() -> String {
         .to_string()
 }
 
-async fn install(bundle_path: &Path, mode: Option<&str>, _force: bool) -> Result<()> {
+async fn install(
+    bundle_path: &Path,
+    mode: Option<&str>,
+    _force: bool,
+    data_only_requested: bool,
+) -> Result<()> {
     if let Some(m) = mode
         && m != "offline"
         && m != "online"
@@ -106,6 +113,8 @@ async fn install(bundle_path: &Path, mode: Option<&str>, _force: bool) -> Result
         "bundle 校验通过: version={} arch={} schema=v{}",
         manifest.bundle_version, manifest.arch, manifest.schema_version
     );
+    // 显式 --data-only，或 bundle 本身不含镜像（data-only bundle）都走数据更新路径
+    let data_only = data_only_requested || manifest.images.is_empty();
 
     // 2. 准备根目录 + 权限预检（在任何破坏性动作之前）
     let reg = PkgRegistry::new()?;
@@ -125,7 +134,11 @@ async fn install(bundle_path: &Path, mode: Option<&str>, _force: bool) -> Result
     fs::create_dir_all(&staging)
         .with_context(|| format!("创建暂存目录失败: {}", staging.display()))?;
 
-    let result = install_staged(&reg, &manifest, bundle_path, &staging, mode).await;
+    let result = if data_only {
+        update_data_only(&reg, &manifest, bundle_path, &staging).await
+    } else {
+        install_staged(&reg, &manifest, bundle_path, &staging, mode).await
+    };
     // 无论成败都清理暂存目录（失败时尽量保留错误上下文）
     let _ = fs::remove_dir_all(&staging);
     result
@@ -151,7 +164,11 @@ async fn install_staged(
 
     // 6. 加载镜像（先于数据切换，避免数据就绪但镜像缺失）
     if manifest.images.is_empty() {
-        bail!("manifest 未声明任何镜像（images 为空）");
+        bail!(
+            "manifest 未声明任何镜像（images 为空）。\n  \
+             如果是 data-only bundle，请使用: nuwax-cli pkg-registry update --bundle <path> --data-only\n  \
+             首次安装请使用含 images 的完整 bundle。"
+        );
     }
     for img in &manifest.images {
         let tar = staging.join(&img.tar);
@@ -167,55 +184,20 @@ async fn install_staged(
         verify_devpi_entrypoint(&devpi_img.image, &manifest.devpi_entrypoint_sha256)?;
     }
 
-    // 7. 停止已在运行的旧服务（仅在 compose 与 .env.offline 都存在时才是完整安装）
-    if reg.compose_path().exists()
-        && reg.env_path().exists()
-        && let Err(e) = reg.down().await
-    {
-        warn!("停止旧的私服服务失败（继续）: {e:#}");
-    }
-
-    // 8. 私有包保护：把旧数据里的 @nuwax/* 补回 staging 数据
+    // 7. 停旧服务 → 合并私有包 → 原子替换 data/
+    let backup = replace_data_with_staging(reg, &staged_data).await?;
     let data_dir = reg.data_dir();
-    if data_dir.exists() {
-        let restored =
-            bundle::merge_private_packages(&data_dir, &staged_data, consts::PRIVATE_NPM_SCOPE)?;
-        if !restored.is_empty() {
-            println!(
-                "已保留客户私有包 {} 个: {}",
-                restored.len(),
-                restored.join(", ")
-            );
-        }
-    }
-
-    // 9. 原子替换 data/（失败回滚）
-    let backup = reg
-        .root()
-        .join(format!("{}{}", consts::BACKUP_PREFIX, now_marker()));
-    let had_old = data_dir.exists();
-    if had_old {
-        fs::rename(&data_dir, &backup)
-            .with_context(|| format!("移动旧数据到备份失败: {}", data_dir.display()))?;
-    }
-    if let Err(e) = fs::rename(&staged_data, &data_dir) {
-        if had_old {
-            let _ = fs::rename(&backup, &data_dir);
-        }
-        return Err(e).with_context(|| format!("替换数据目录失败: {}", data_dir.display()));
-    }
-
-    let rollback_data = |data_dir: &Path, backup: &Path, had_old: bool| {
+    let rollback_data = |data_dir: &Path, backup: &Option<PathBuf>| {
         let _ = fs::remove_dir_all(data_dir);
-        if had_old {
-            let _ = fs::rename(backup, data_dir);
+        if let Some(b) = backup {
+            let _ = fs::rename(b, data_dir);
         }
     };
 
     // 10. 写入 compose 源（src/）—— 失败则回滚 data
     let src_dir = staging.join("src");
     if let Err(e) = bundle::copy_src_tree(&src_dir, reg.root()) {
-        rollback_data(&data_dir, &backup, had_old);
+        rollback_data(&data_dir, &backup);
         return Err(e);
     }
     if !reg.env_path().is_file() {
@@ -230,7 +212,7 @@ async fn install_staged(
                 reg.env_path().display()
             );
         } else {
-            rollback_data(&data_dir, &backup, had_old);
+            rollback_data(&data_dir, &backup);
             bail!("bundle src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
         }
     }
@@ -255,8 +237,86 @@ async fn install_staged(
         consts::PROJECT_NAME,
         reg.root().display()
     );
+    if let Some(b) = &backup {
+        println!("   旧数据已备份到: {}", b.display());
+    }
+    Ok(())
+}
+
+/// 停旧服务 → 合并私有包 → 原子替换 data/。返回旧数据的备份路径（若有旧数据）。
+async fn replace_data_with_staging(
+    reg: &PkgRegistry,
+    staged_data: &Path,
+) -> Result<Option<PathBuf>> {
+    // 停止已在运行的旧服务（仅在 compose 与 .env.offline 都存在时才是完整安装）
+    if reg.compose_path().exists()
+        && reg.env_path().exists()
+        && let Err(e) = reg.down().await
+    {
+        warn!("停止旧的私服服务失败（继续）: {e:#}");
+    }
+
+    // 私有包保护：把旧数据里的 @nuwax/* 补回 staging 数据
+    let data_dir = reg.data_dir();
+    if data_dir.exists() {
+        let restored =
+            bundle::merge_private_packages(&data_dir, staged_data, consts::PRIVATE_NPM_SCOPE)?;
+        if !restored.is_empty() {
+            println!(
+                "已保留客户私有包 {} 个: {}",
+                restored.len(),
+                restored.join(", ")
+            );
+        }
+    }
+
+    // 原子替换 data/（失败回滚）
+    let backup = reg
+        .root()
+        .join(format!("{}{}", consts::BACKUP_PREFIX, now_marker()));
+    let had_old = data_dir.exists();
     if had_old {
-        println!("   旧数据已备份到: {}", backup.display());
+        fs::rename(&data_dir, &backup)
+            .with_context(|| format!("移动旧数据到备份失败: {}", data_dir.display()))?;
+    }
+    if let Err(e) = fs::rename(staged_data, &data_dir) {
+        if had_old {
+            let _ = fs::rename(&backup, &data_dir);
+        }
+        return Err(e).with_context(|| format!("替换数据目录失败: {}", data_dir.display()));
+    }
+    Ok(had_old.then_some(backup))
+}
+
+/// 只更新离线数据（data-only）：不加载镜像、不重写 compose 源、不动 `.env.offline`。
+async fn update_data_only(
+    reg: &PkgRegistry,
+    manifest: &bundle::BundleManifest,
+    bundle_path: &Path,
+    staging: &Path,
+) -> Result<()> {
+    // 数据更新要求私服已安装（compose + .env.offline 在）
+    reg.ensure_installed()?;
+
+    // 解包（tar 保留 mode）+ staging 完整性校验
+    bundle::extract_bundle(bundle_path, staging)?;
+    let staged_data = staging.join(consts::DATA_DIR_NAME);
+    let counts = bundle::check_data_integrity(&staged_data)?;
+    println!(
+        "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
+        counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+    );
+
+    // 停旧服务 → 合并私有包 → 原子替换 data/（不动镜像、src、.env、已安装 manifest）
+    let backup = replace_data_with_staging(reg, &staged_data).await?;
+
+    reg.up().await?;
+    println!(
+        "✅ 离线数据已更新（仅替换 data/，镜像与配置未改动）bundle version={} data_rev={}",
+        manifest.bundle_version, manifest.data_rev
+    );
+    if let Some(b) = &backup {
+        println!("   旧数据已备份到: {}", b.display());
     }
     Ok(())
 }
