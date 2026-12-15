@@ -30,6 +30,11 @@ use super::package_replace::{set_mode, validate_archive_entry_name};
 /// 当前支持的 manifest schema 版本
 pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
 
+/// manifest 的 `kind` 取值：镜像仓库软件包（images + src）
+pub const KIND_REGISTRY: &str = "registry";
+/// manifest 的 `kind` 取值：离线数据包（data）
+pub const KIND_DATA: &str = "data";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleImage {
     /// 镜像引用（如 `verdaccio/verdaccio:6`）
@@ -51,6 +56,10 @@ pub struct BundlePackages {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleManifest {
     pub schema_version: u32,
+    /// 包类型：`registry`（镜像仓库软件包：images + src）或 `data`（离线数据包：data）。
+    /// 缺省时按 `images` 是否为空推断（兼容旧包）。
+    #[serde(default)]
+    pub kind: String,
     pub bundle_version: String,
     pub arch: String,
     #[serde(default)]
@@ -64,6 +73,21 @@ pub struct BundleManifest {
     pub devpi_entrypoint_sha256: String,
     #[serde(default)]
     pub packages: BundlePackages,
+}
+
+impl BundleManifest {
+    /// 是否为数据包（kind=data，或旧包缺省 kind 且 images 为空）
+    pub fn is_data(&self) -> bool {
+        self.kind == KIND_DATA || (self.kind.is_empty() && self.images.is_empty())
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_data() {
+            KIND_DATA
+        } else {
+            KIND_REGISTRY
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]

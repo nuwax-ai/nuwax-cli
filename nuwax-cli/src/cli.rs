@@ -221,11 +221,14 @@ pub enum CacheCommand {
 /// / slim channel, see `AutoUpgradeDeployCommand::RegistryDeploy`).
 #[derive(Subcommand, Debug)]
 pub enum PkgRegistryCommand {
-    /// Install from an offline bundle (images + compose source + data)
+    /// Install registry software package (images + compose source); optionally import a data package
     Install {
-        /// Path to the packages-registry bundle (.tar.gz)
+        /// Path to the registry software package (.tar.gz, kind=registry)
         #[arg(long)]
-        bundle: PathBuf,
+        package: PathBuf,
+        /// Optional path to an offline data package (.tar.gz, kind=data)
+        #[arg(long)]
+        data: Option<PathBuf>,
         /// Registry mode: offline (default, zero egress) or online (upstream fallback)
         #[arg(long, value_parser = ["offline", "online"])]
         mode: Option<String>,
@@ -233,15 +236,17 @@ pub enum PkgRegistryCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Update an existing installation from a new bundle (keeps private packages)
+    /// Update registry software package (reload images + rewrite compose source; data preserved)
     Update {
-        /// Path to the packages-registry bundle (.tar.gz)
+        /// Path to the registry software package (.tar.gz, kind=registry)
+        #[arg(long)]
+        package: PathBuf,
+    },
+    /// Update cached offline data only (from a data package, kind=data)
+    UpdateData {
+        /// Path to the offline data package (.tar.gz, kind=data)
         #[arg(long)]
         bundle: PathBuf,
-        /// Only replace cached data (skip image load / compose source rewrite / .env changes).
-        /// Also implied when the bundle has no images (data-only bundle).
-        #[arg(long)]
-        data_only: bool,
     },
     /// Show package registry service status
     Status,

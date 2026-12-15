@@ -2,6 +2,10 @@
 //!
 //! 不依赖 CliApp / 业务数据库，在 `main.rs` 中特判分发（同 `device-info` / `diff-sql`）。
 //!
+//! 两种离线包（manifest `kind` 区分）：
+//! - **registry**（软件包）：`images/` + `src/` → `install --package` / `update --package`
+//! - **data**（数据包）：`data/` → `install --data` / `update-data`
+//!
 //! 设计约定（方案 §18.4）：
 //! - **默认不需要 root**，不自动提权；不可写时明确报错并提示用 `sudo nuwax-cli`。
 //! - **Windows 暂不支持**：入口显式拒绝（文件权限无法保留会导致 devpi 静默起不来）。
@@ -25,13 +29,13 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
     ensure_supported_platform()?;
     match cmd {
         PkgRegistryCommand::Install {
-            bundle,
+            package,
+            data,
             mode,
             force,
-        } => install(&bundle, mode.as_deref(), force, false).await,
-        PkgRegistryCommand::Update { bundle, data_only } => {
-            install(&bundle, None, true, data_only).await
-        }
+        } => install(&package, data.as_deref(), mode.as_deref(), force).await,
+        PkgRegistryCommand::Update { package } => update_package(&package).await,
+        PkgRegistryCommand::UpdateData { bundle } => update_data(&bundle).await,
         PkgRegistryCommand::Status => status().await,
         PkgRegistryCommand::Start => start().await,
         PkgRegistryCommand::Stop => stop().await,
@@ -92,11 +96,50 @@ fn now_marker() -> String {
         .to_string()
 }
 
+/// 在私服根目录下创建暂存目录（与目标 data 同盘 → rename 原子）
+fn make_staging(reg: &PkgRegistry) -> Result<PathBuf> {
+    let staging = reg
+        .root()
+        .join(format!("{}{}", consts::STAGING_PREFIX, std::process::id()));
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    fs::create_dir_all(&staging)
+        .with_context(|| format!("创建暂存目录失败: {}", staging.display()))?;
+    Ok(staging)
+}
+
+/// 校验 sha256 + manifest + 归档路径安全，返回 manifest
+fn verify_bundle_file(bundle_path: &Path) -> Result<bundle::BundleManifest> {
+    bundle::verify_sha256(bundle_path)?;
+    let manifest = bundle::read_manifest_from_archive(bundle_path)?;
+    crate::utils::validate_archive_paths(bundle_path)?;
+    println!(
+        "bundle 校验通过: kind={} version={} arch={} schema=v{}",
+        manifest.kind_label(),
+        manifest.bundle_version,
+        manifest.arch,
+        manifest.schema_version
+    );
+    Ok(manifest)
+}
+
+/// 停止已在运行的旧服务（仅在 compose 与 .env.offline 都存在时才是完整安装）
+async fn stop_if_running(reg: &PkgRegistry) {
+    if reg.compose_path().exists()
+        && reg.env_path().exists()
+        && let Err(e) = reg.down().await
+    {
+        warn!("停止旧的私服服务失败（继续）: {e:#}");
+    }
+}
+
+/// 首次安装：软件包（images + src）+ 可选数据包（data）
 async fn install(
-    bundle_path: &Path,
+    package_path: &Path,
+    data_path: Option<&Path>,
     mode: Option<&str>,
     _force: bool,
-    data_only_requested: bool,
 ) -> Result<()> {
     if let Some(m) = mode
         && m != "offline"
@@ -105,18 +148,28 @@ async fn install(
         bail!("无效的 --mode: {m}（可选 offline / online）");
     }
 
-    // 1. 先校验 bundle（不产生任何副作用）
-    bundle::verify_sha256(bundle_path)?;
-    let manifest = bundle::read_manifest_from_archive(bundle_path)?;
-    crate::utils::validate_archive_paths(bundle_path)?;
-    println!(
-        "bundle 校验通过: version={} arch={} schema=v{}",
-        manifest.bundle_version, manifest.arch, manifest.schema_version
-    );
-    // 显式 --data-only，或 bundle 本身不含镜像（data-only bundle）都走数据更新路径
-    let data_only = data_only_requested || manifest.images.is_empty();
+    // 1. 先校验（不产生任何副作用）
+    let manifest = verify_bundle_file(package_path)?;
+    if manifest.is_data() {
+        bail!(
+            "--package 需要「镜像仓库软件包」(kind=registry)，传入的是数据包。\n  \
+             数据包请使用: nuwax-cli pkg-registry update-data --bundle <path>"
+        );
+    }
+    if manifest.images.is_empty() {
+        bail!("软件包 manifest 未声明任何镜像（images 为空）");
+    }
+    if let Some(d) = data_path {
+        let dm = verify_bundle_file(d)?;
+        if !dm.is_data() {
+            bail!(
+                "--data 需要「离线数据包」(kind=data)，传入的是软件包。\n  \
+                 请分别传入: --package <软件包> --data <数据包>"
+            );
+        }
+    }
 
-    // 2. 准备根目录 + 权限预检（在任何破坏性动作之前）
+    // 2. 根目录 + 权限预检
     let reg = PkgRegistry::new()?;
     let root = reg.root().to_path_buf();
     fs::create_dir_all(&root).with_context(|| format!("创建私服目录失败: {}", root.display()))?;
@@ -126,20 +179,9 @@ async fn install(
         ensure_writable(&data_dir)?;
     }
 
-    // 3. 暂存目录（与目标 data 同盘 → rename 原子）
-    let staging = root.join(format!("{}{}", consts::STAGING_PREFIX, std::process::id()));
-    if staging.exists() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    fs::create_dir_all(&staging)
-        .with_context(|| format!("创建暂存目录失败: {}", staging.display()))?;
-
-    let result = if data_only {
-        update_data_only(&reg, &manifest, bundle_path, &staging).await
-    } else {
-        install_staged(&reg, &manifest, bundle_path, &staging, mode).await
-    };
-    // 无论成败都清理暂存目录（失败时尽量保留错误上下文）
+    // 3. 暂存 + 执行
+    let staging = make_staging(&reg)?;
+    let result = install_staged(&reg, &manifest, package_path, data_path, &staging, mode).await;
     let _ = fs::remove_dir_all(&staging);
     result
 }
@@ -147,62 +189,82 @@ async fn install(
 async fn install_staged(
     reg: &PkgRegistry,
     manifest: &bundle::BundleManifest,
-    bundle_path: &Path,
+    package_path: &Path,
+    data_path: Option<&Path>,
     staging: &Path,
     mode: Option<&str>,
 ) -> Result<()> {
-    // 4. 解包（tar 保留 mode —— 解决 devpi .nodeinfo 0600 问题）
-    bundle::extract_bundle(bundle_path, staging)?;
+    // 4. 解包软件包（tar 保留 mode）
+    bundle::extract_bundle(package_path, staging)?;
 
-    // 5. staging 数据完整性校验
-    let staged_data = staging.join(consts::DATA_DIR_NAME);
-    let counts = bundle::check_data_integrity(&staged_data)?;
-    println!(
-        "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
-        counts.npm_packages, counts.devpi_files, counts.devpi_wheels
-    );
-
-    // 6. 加载镜像（先于数据切换，避免数据就绪但镜像缺失）
-    if manifest.images.is_empty() {
-        bail!(
-            "manifest 未声明任何镜像（images 为空）。\n  \
-             如果是 data-only bundle，请使用: nuwax-cli pkg-registry update --bundle <path> --data-only\n  \
-             首次安装请使用含 images 的完整 bundle。"
-        );
-    }
+    // 5. 加载镜像 + entrypoint 版本自检
     for img in &manifest.images {
         let tar = staging.join(&img.tar);
         if !tar.is_file() {
-            bail!("bundle 缺少镜像 tar: {}", img.tar);
+            bail!("软件包缺少镜像 tar: {}", img.tar);
         }
         let loaded = reg.load_image_tar(&tar).await?;
         info!("镜像已载入: {} ({})", img.tar, loaded);
     }
-
-    // 6.1 devpi entrypoint 版本自检（§17.4 ②：镜像未重建会让 offline 模式静默失效）
     if let Some(devpi_img) = manifest.images.iter().find(|i| i.image.contains("devpi")) {
         verify_devpi_entrypoint(&devpi_img.image, &manifest.devpi_entrypoint_sha256)?;
     }
 
-    // 7. 停旧服务 → 合并私有包 → 原子替换 data/
-    let backup = replace_data_with_staging(reg, &staged_data).await?;
+    // 6. 若提供数据包：解包到 staging 并做完整性校验（在任何破坏性动作之前）
+    let staged_data = if let Some(dp) = data_path {
+        let data_staging = staging.join("data-pkg");
+        bundle::extract_bundle(dp, &data_staging)?;
+        let sd = data_staging.join(consts::DATA_DIR_NAME);
+        let counts = bundle::check_data_integrity(&sd)?;
+        println!(
+            "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
+            counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+        );
+        Some(sd)
+    } else {
+        None
+    };
+
+    // 7. 停旧服务
+    stop_if_running(reg).await;
+
+    // 8. 数据目录：有数据包 → 合并私有包 + 原子替换；否则保留已有 / 新建空目录
     let data_dir = reg.data_dir();
-    let rollback_data = |data_dir: &Path, backup: &Option<PathBuf>| {
+    let swapped = staged_data.is_some();
+    let backup = if let Some(sd) = &staged_data {
+        replace_data_with_staging(reg, sd).await?
+    } else {
+        if !data_dir.exists() {
+            // 先建好 bind mount 源目录，避免 docker compose 以 root 身份创建
+            fs::create_dir_all(data_dir.join("verdaccio"))
+                .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+            fs::create_dir_all(data_dir.join("devpi"))?;
+            println!(
+                "未提供 --data：已初始化空数据目录（可稍后 update-data 导入）{}",
+                data_dir.display()
+            );
+        }
+        None
+    };
+
+    let rollback_data = |data_dir: &Path, backup: &Option<PathBuf>, swapped: bool| {
+        if !swapped {
+            return;
+        }
         let _ = fs::remove_dir_all(data_dir);
         if let Some(b) = backup {
             let _ = fs::rename(b, data_dir);
         }
     };
 
-    // 10. 写入 compose 源（src/）—— 失败则回滚 data
+    // 9. 写入 compose 源（src/）—— 失败则回滚数据替换
     let src_dir = staging.join("src");
     if let Err(e) = bundle::copy_src_tree(&src_dir, reg.root()) {
-        rollback_data(&data_dir, &backup);
+        rollback_data(&data_dir, &backup, swapped);
         return Err(e);
     }
     if !reg.env_path().is_file() {
-        // bundle 里只带 .env.offline.example（真实 .env.offline 不入库/随客户改），
-        // 首次安装时从模板生成
+        // 包里只带 .env.offline.example（真实 .env.offline 不入库/随客户改），首次安装时生成
         let example = reg.root().join(".env.offline.example");
         if example.is_file() {
             fs::copy(&example, reg.env_path())
@@ -212,26 +274,25 @@ async fn install_staged(
                 reg.env_path().display()
             );
         } else {
-            rollback_data(&data_dir, &backup);
-            bail!("bundle src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
+            rollback_data(&data_dir, &backup, swapped);
+            bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
         }
     }
 
-    // 11. --mode 覆盖（仅显式传入时）
+    // 10. --mode 覆盖（仅显式传入时）
     if let Some(m) = mode {
         apply_mode(&reg.env_path(), m)?;
     }
 
-    // 12. 落盘 manifest（供 verify 使用）
+    // 11. 落盘软件包 manifest（供 verify 使用）
     let staged_manifest = staging.join("manifest.json");
     if staged_manifest.is_file() {
         fs::copy(&staged_manifest, reg.root().join("manifest.json"))
             .context("写入已安装 manifest.json 失败")?;
     }
 
-    // 13. 启动
+    // 12. 启动
     reg.up().await?;
-
     println!(
         "✅ 包私服已启动 (project={}, dir={})",
         consts::PROJECT_NAME,
@@ -243,19 +304,127 @@ async fn install_staged(
     Ok(())
 }
 
-/// 停旧服务 → 合并私有包 → 原子替换 data/。返回旧数据的备份路径（若有旧数据）。
+/// 软件包更新：重载镜像 + 重写 compose 源（数据目录原样保留）
+async fn update_package(package_path: &Path) -> Result<()> {
+    let manifest = verify_bundle_file(package_path)?;
+    if manifest.is_data() {
+        bail!(
+            "update 需要「镜像仓库软件包」(kind=registry)，传入的是数据包。\n  \
+             数据包请使用: nuwax-cli pkg-registry update-data --bundle <path>"
+        );
+    }
+    if manifest.images.is_empty() {
+        bail!("软件包 manifest 未声明任何镜像（images 为空）");
+    }
+
+    let reg = PkgRegistry::new()?;
+    reg.ensure_installed()?;
+    ensure_writable(reg.root())?;
+
+    let staging = make_staging(&reg)?;
+    let result = update_package_staged(&reg, &manifest, package_path, &staging).await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+async fn update_package_staged(
+    reg: &PkgRegistry,
+    manifest: &bundle::BundleManifest,
+    package_path: &Path,
+    staging: &Path,
+) -> Result<()> {
+    bundle::extract_bundle(package_path, staging)?;
+
+    for img in &manifest.images {
+        let tar = staging.join(&img.tar);
+        if !tar.is_file() {
+            bail!("软件包缺少镜像 tar: {}", img.tar);
+        }
+        let loaded = reg.load_image_tar(&tar).await?;
+        info!("镜像已载入: {} ({})", img.tar, loaded);
+    }
+    if let Some(devpi_img) = manifest.images.iter().find(|i| i.image.contains("devpi")) {
+        verify_devpi_entrypoint(&devpi_img.image, &manifest.devpi_entrypoint_sha256)?;
+    }
+
+    // 只重写 compose 源（src/），数据目录原样保留；已有 .env.offline 不覆盖
+    bundle::copy_src_tree(&staging.join("src"), reg.root())?;
+    if !reg.env_path().is_file() {
+        bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
+    }
+
+    let staged_manifest = staging.join("manifest.json");
+    if staged_manifest.is_file() {
+        fs::copy(&staged_manifest, reg.root().join("manifest.json"))
+            .context("写入已安装 manifest.json 失败")?;
+    }
+
+    // docker compose up -d 会按配置变化重建容器；数据卷不变
+    reg.up().await?;
+    println!(
+        "✅ 镜像仓库软件已更新（数据未改动）version={} arch={}",
+        manifest.bundle_version, manifest.arch
+    );
+    Ok(())
+}
+
+/// 数据包更新：只替换 data/（不动镜像、src、.env、已安装 manifest）
+async fn update_data(bundle_path: &Path) -> Result<()> {
+    let manifest = verify_bundle_file(bundle_path)?;
+    if !manifest.is_data() {
+        bail!(
+            "update-data 需要「离线数据包」(kind=data)，传入的是软件包。\n  \
+             软件包请使用: nuwax-cli pkg-registry install --package <path> 或 update --package <path>"
+        );
+    }
+
+    let reg = PkgRegistry::new()?;
+    reg.ensure_installed()?;
+    let data_dir = reg.data_dir();
+    if data_dir.exists() {
+        ensure_writable(&data_dir)?;
+    }
+
+    let staging = make_staging(&reg)?;
+    let result = update_data_staged(&reg, &manifest, bundle_path, &staging).await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+async fn update_data_staged(
+    reg: &PkgRegistry,
+    manifest: &bundle::BundleManifest,
+    bundle_path: &Path,
+    staging: &Path,
+) -> Result<()> {
+    bundle::extract_bundle(bundle_path, staging)?;
+    let staged_data = staging.join(consts::DATA_DIR_NAME);
+    let counts = bundle::check_data_integrity(&staged_data)?;
+    println!(
+        "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
+        counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+    );
+
+    stop_if_running(reg).await;
+    let backup = replace_data_with_staging(reg, &staged_data).await?;
+
+    reg.up().await?;
+    println!(
+        "✅ 离线数据已更新（仅替换 data/，镜像与配置未改动）data_rev={}",
+        manifest.data_rev
+    );
+    if let Some(b) = &backup {
+        println!("   旧数据已备份到: {}", b.display());
+    }
+    Ok(())
+}
+
+/// 合并私有包 → 原子替换 data/。返回旧数据的备份路径（若有旧数据）。
+/// 调用方需先停止旧服务（`stop_if_running`）。
 async fn replace_data_with_staging(
     reg: &PkgRegistry,
     staged_data: &Path,
 ) -> Result<Option<PathBuf>> {
-    // 停止已在运行的旧服务（仅在 compose 与 .env.offline 都存在时才是完整安装）
-    if reg.compose_path().exists()
-        && reg.env_path().exists()
-        && let Err(e) = reg.down().await
-    {
-        warn!("停止旧的私服服务失败（继续）: {e:#}");
-    }
-
     // 私有包保护：把旧数据里的 @nuwax/* 补回 staging 数据
     let data_dir = reg.data_dir();
     if data_dir.exists() {
@@ -286,39 +455,6 @@ async fn replace_data_with_staging(
         return Err(e).with_context(|| format!("替换数据目录失败: {}", data_dir.display()));
     }
     Ok(had_old.then_some(backup))
-}
-
-/// 只更新离线数据（data-only）：不加载镜像、不重写 compose 源、不动 `.env.offline`。
-async fn update_data_only(
-    reg: &PkgRegistry,
-    manifest: &bundle::BundleManifest,
-    bundle_path: &Path,
-    staging: &Path,
-) -> Result<()> {
-    // 数据更新要求私服已安装（compose + .env.offline 在）
-    reg.ensure_installed()?;
-
-    // 解包（tar 保留 mode）+ staging 完整性校验
-    bundle::extract_bundle(bundle_path, staging)?;
-    let staged_data = staging.join(consts::DATA_DIR_NAME);
-    let counts = bundle::check_data_integrity(&staged_data)?;
-    println!(
-        "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
-        counts.npm_packages, counts.devpi_files, counts.devpi_wheels
-    );
-
-    // 停旧服务 → 合并私有包 → 原子替换 data/（不动镜像、src、.env、已安装 manifest）
-    let backup = replace_data_with_staging(reg, &staged_data).await?;
-
-    reg.up().await?;
-    println!(
-        "✅ 离线数据已更新（仅替换 data/，镜像与配置未改动）bundle version={} data_rev={}",
-        manifest.bundle_version, manifest.data_rev
-    );
-    if let Some(b) = &backup {
-        println!("   旧数据已备份到: {}", b.display());
-    }
-    Ok(())
 }
 
 /// 把 `--mode` 写进 `.env.offline`（同时联动 `VERDACCIO_CONFIG` 两档配置）
@@ -434,13 +570,21 @@ async fn restart() -> Result<()> {
 
 async fn verify(bundle_path: Option<&Path>) -> Result<()> {
     if let Some(b) = bundle_path {
-        bundle::verify_sha256(b)?;
-        let m = bundle::read_manifest_from_archive(b)?;
-        crate::utils::validate_archive_paths(b)?;
-        println!(
-            "bundle 校验通过: version={} arch={} schema=v{}",
-            m.bundle_version, m.arch, m.schema_version
-        );
+        let m = verify_bundle_file(b)?;
+        if m.is_data() {
+            println!(
+                "data package: data_rev={} arch={} schema=v{} npm={} pypi={}",
+                m.data_rev, m.arch, m.schema_version, m.packages.npm, m.packages.pypi
+            );
+        } else {
+            println!(
+                "registry package: version={} arch={} schema=v{} images={}",
+                m.bundle_version,
+                m.arch,
+                m.schema_version,
+                m.images.len()
+            );
+        }
         return Ok(());
     }
 
