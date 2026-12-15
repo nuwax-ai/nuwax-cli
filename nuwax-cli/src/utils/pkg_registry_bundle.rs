@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 use super::contains_unsafe_component;
@@ -465,6 +466,103 @@ fn copy_src_entries(src: &Path, dst: &Path, written: &mut Vec<String>) -> Result
     Ok(())
 }
 
+/// 从已安装的 `data/` 导出「离线数据包」（`manifest.json` + `data/`），
+/// 并在输出目录写出 `<pkg>.sha256` 与 `<base>.manifest.json` 旁路文件。
+///
+/// 产物与打包脚本 `--data-only` 的格式一致（`packages-registry-data-<rev>-<arch>.tar.gz`），
+/// 可直接用于 `install --data` / `update-data`。
+///
+/// 注意：tar 打包保留文件 mode；若数据由容器以 root 写出（如 devpi 的 `.nodeinfo` 0600），
+/// 需要以 root / sudo 运行才能读取。
+pub fn export_data_package(
+    data_dir: &Path,
+    out_dir: &Path,
+    data_rev: &str,
+    bundle_version: &str,
+    arch: &str,
+) -> Result<PathBuf> {
+    if !data_dir.is_dir() {
+        bail!("数据目录不存在: {}", data_dir.display());
+    }
+    let counts = check_data_integrity(data_dir)?;
+
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("创建输出目录失败: {}", out_dir.display()))?;
+
+    let manifest = BundleManifest {
+        schema_version: BUNDLE_SCHEMA_VERSION,
+        kind: KIND_DATA.to_string(),
+        bundle_version: bundle_version.to_string(),
+        arch: arch.to_string(),
+        created_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        data_rev: data_rev.to_string(),
+        images: Vec::new(),
+        devpi_entrypoint_sha256: String::new(),
+        packages: BundlePackages {
+            npm: counts.npm_packages as u32,
+            pypi: counts.devpi_files as u32,
+        },
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).context("序列化 manifest 失败")?;
+
+    let base = format!("packages-registry-data-{data_rev}-{arch}");
+    let pkg_path = out_dir.join(format!("{base}.tar.gz"));
+    let tmp = out_dir.join(format!(".{base}.tar.gz.tmp"));
+
+    {
+        let file =
+            File::create(&tmp).with_context(|| format!("创建临时包失败: {}", tmp.display()))?;
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+
+        // manifest.json（放在包根）
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest_bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "manifest.json", manifest_bytes.as_slice())
+            .context("写入 manifest.json 失败")?;
+
+        // data/（append_dir_all 保留每个文件的 mode）
+        builder.append_dir_all("data", data_dir).with_context(|| {
+            format!(
+                "打包数据目录失败: {}（数据可能由容器以 root 写出，请用 sudo 运行）",
+                data_dir.display()
+            )
+        })?;
+        builder
+            .into_inner()
+            .context("写 tar 失败")?
+            .finish()
+            .context("压缩收尾失败")?;
+    }
+    fs::rename(&tmp, &pkg_path).context("写入数据包失败")?;
+
+    let digest = client_core::backup_release::file_hash(&pkg_path)?;
+    fs::write(
+        sidecar_sha256_path(&pkg_path),
+        format!(
+            "{digest}  {}\n",
+            pkg_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+    )?;
+    fs::write(
+        out_dir.join(format!("{base}.manifest.json")),
+        &manifest_bytes,
+    )?;
+    Ok(pkg_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +780,38 @@ mod tests {
         swap_dir_children(&target, &staged, &backup).unwrap();
         assert!(target.join("a.txt").is_file());
         assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn export_data_package_roundtrip() {
+        let base = std::env::temp_dir().join("prego-export");
+        let _ = fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let out = base.join("out");
+        make_data(&data);
+
+        let pkg = export_data_package(&data, &out, "rev1", "0.1.511", "amd64").unwrap();
+        assert!(pkg.is_file());
+        assert_eq!(
+            pkg.file_name().unwrap().to_string_lossy(),
+            "packages-registry-data-rev1-amd64.tar.gz"
+        );
+        // sha256 sidecar 与外部 manifest 存在且可校验
+        verify_sha256(&pkg).unwrap();
+        assert!(
+            out.join("packages-registry-data-rev1-amd64.manifest.json")
+                .is_file()
+        );
+        // 包里 manifest 可读，kind=data、计数正确
+        let m = read_manifest_from_archive(&pkg).unwrap();
+        assert!(m.is_data());
+        assert_eq!(m.data_rev, "rev1");
+        assert_eq!(m.packages.npm, 1);
+        // 解包后数据完整性校验通过
+        let dest = base.join("extract");
+        fs::create_dir_all(&dest).unwrap();
+        extract_bundle(&pkg, &dest).unwrap();
+        let counts = check_data_integrity(&dest.join("data")).unwrap();
+        assert_eq!(counts.npm_packages, 1);
     }
 }

@@ -248,6 +248,18 @@ pub enum PkgRegistryCommand {
         #[arg(long)]
         bundle: PathBuf,
     },
+    /// Export cached offline data as a data package (kind=data) for distribution
+    Export {
+        /// Output directory (default: current directory)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Data revision label (default: current date YYYYMMDD)
+        #[arg(long)]
+        data_rev: Option<String>,
+        /// Architecture label (default: from installed manifest, else current arch)
+        #[arg(long)]
+        arch: Option<String>,
+    },
     /// Show package registry service status
     Status,
     /// Start package registry services

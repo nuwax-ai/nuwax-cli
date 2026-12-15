@@ -36,6 +36,11 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
         } => install(&package, data.as_deref(), mode.as_deref(), force).await,
         PkgRegistryCommand::Update { package } => update_package(&package).await,
         PkgRegistryCommand::UpdateData { bundle } => update_data(&bundle).await,
+        PkgRegistryCommand::Export {
+            out_dir,
+            data_rev,
+            arch,
+        } => export(out_dir.as_deref(), data_rev.as_deref(), arch.as_deref()).await,
         PkgRegistryCommand::Status => status().await,
         PkgRegistryCommand::Start => start().await,
         PkgRegistryCommand::Stop => stop().await,
@@ -420,6 +425,56 @@ async fn update_data_staged(
     if let Some(b) = &backup {
         println!("   旧数据已备份到: {}", b.display());
     }
+    Ok(())
+}
+
+/// 把已安装的离线数据导出为数据包（kind=data），供分发/复用到其它环境
+async fn export(out_dir: Option<&Path>, data_rev: Option<&str>, arch: Option<&str>) -> Result<()> {
+    let reg = PkgRegistry::new()?;
+    reg.ensure_installed()?;
+    let data_dir = reg.data_dir();
+    if !data_dir.is_dir() {
+        bail!(
+            "未找到数据目录: {}\n  请先执行 install --package/--data 或 update-data",
+            data_dir.display()
+        );
+    }
+
+    // 版本/架构默认值取自已安装的软件包 manifest
+    let installed = fs::read_to_string(reg.root().join("manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<bundle::BundleManifest>(&s).ok());
+    let version = installed
+        .as_ref()
+        .map(|m| m.bundle_version.as_str())
+        .unwrap_or("dev")
+        .to_string();
+    let arch_default = installed
+        .as_ref()
+        .map(|m| m.arch.clone())
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| match std::env::consts::ARCH {
+            "x86_64" => "amd64".to_string(),
+            "aarch64" => "arm64".to_string(),
+            other => other.to_string(),
+        });
+    let arch = arch.unwrap_or(&arch_default);
+
+    let default_rev = chrono::Local::now().format("%Y%m%d").to_string();
+    let data_rev = data_rev.unwrap_or(&default_rev);
+
+    let out = out_dir.unwrap_or_else(|| Path::new("."));
+    let pkg = bundle::export_data_package(&data_dir, out, data_rev, &version, arch)?;
+    let digest = fs::read_to_string(bundle::sidecar_sha256_path(&pkg))
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_string))
+        .unwrap_or_default();
+    println!("✅ 已导出数据包: {}", pkg.display());
+    println!("   sha256: {digest}");
+    println!(
+        "   用法: nuwax-cli pkg-registry update-data --bundle {}  (或 install --data)",
+        pkg.display()
+    );
     Ok(())
 }
 
