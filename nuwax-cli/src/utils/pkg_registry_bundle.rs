@@ -318,6 +318,61 @@ fn count_npm_packages(data: &Path) -> Result<usize> {
     Ok(n)
 }
 
+/// 用 `staged` 的子项替换 `target` 的子项：target 原内容先移入 `backup`。
+///
+/// **不替换 `target` 目录本身（保留其 inode）**——该目录通常是 bind mount 的源目录
+/// （`data/verdaccio` / `data/devpi`）。如果整体 rename 替换目录，
+/// macOS/OrbStack 的文件共享层可能短时间内仍把路径解析到旧 inode，
+/// 导致新容器看不到新数据（表现为包里还是旧缓存）。
+pub fn swap_dir_children(target: &Path, staged: &Path, backup: &Path) -> Result<()> {
+    fs::create_dir_all(target)
+        .with_context(|| format!("创建目标目录失败: {}", target.display()))?;
+    fs::create_dir_all(backup)
+        .with_context(|| format!("创建备份目录失败: {}", backup.display()))?;
+
+    // 1. 旧子项 → backup
+    for entry in fs::read_dir(target)? {
+        let entry = entry?;
+        fs::rename(entry.path(), backup.join(entry.file_name()))
+            .with_context(|| format!("备份旧数据项失败: {}", entry.path().display()))?;
+    }
+    // 2. staged 子项 → target
+    if staged.is_dir() {
+        for entry in fs::read_dir(staged)? {
+            let entry = entry?;
+            fs::rename(entry.path(), target.join(entry.file_name()))
+                .with_context(|| format!("写入新数据项失败: {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 从 `backup` 恢复 `target` 的子项（清空 target 当前子项后放回；用于回滚）。
+pub fn restore_dir_children(target: &Path, backup: &Path) -> Result<()> {
+    if target.is_dir() {
+        for entry in fs::read_dir(target)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+    } else {
+        fs::create_dir_all(target)
+            .with_context(|| format!("创建目标目录失败: {}", target.display()))?;
+    }
+    if backup.is_dir() {
+        for entry in fs::read_dir(backup)? {
+            let entry = entry?;
+            fs::rename(entry.path(), target.join(entry.file_name()))
+                .with_context(|| format!("恢复备份项失败: {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// 递归复制目录（保留文件权限 —— `fs::copy` 在 unix 上会复制 mode）。
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("创建目录失败: {}", dst.display()))?;
@@ -567,5 +622,65 @@ mod tests {
         // 篡改后必须报错
         fs::write(&f, b"tampered").unwrap();
         assert!(verify_sha256(&f).is_err());
+    }
+
+    /// swap_dir_children 必须保留 target 目录 inode（bind mount 安全）并交换子项
+    #[test]
+    fn swap_dir_children_keeps_target_inode() {
+        let base = std::env::temp_dir().join("prego-swap");
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("target");
+        let staged = base.join("staged");
+        let backup = base.join("backup");
+        fs::create_dir_all(target.join("old-sub")).unwrap();
+        fs::write(target.join("old.txt"), b"old").unwrap();
+        fs::create_dir_all(staged.join("new-sub")).unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&target).unwrap().ino()
+        };
+
+        swap_dir_children(&target, &staged, &backup).unwrap();
+
+        // 新内容就位、旧内容进 backup
+        assert!(target.join("new.txt").is_file());
+        assert!(target.join("new-sub").is_dir());
+        assert!(!target.join("old.txt").exists());
+        assert!(backup.join("old.txt").is_file());
+        assert!(backup.join("old-sub").is_dir());
+        assert_eq!(fs::read(target.join("new.txt")).unwrap(), b"new");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino_after = fs::metadata(&target).unwrap().ino();
+            assert_eq!(ino_before, ino_after, "target dir inode must not change");
+        }
+
+        // 回滚：恢复旧内容
+        restore_dir_children(&target, &backup).unwrap();
+        assert!(target.join("old.txt").is_file());
+        assert!(target.join("old-sub").is_dir());
+        assert!(!target.join("new.txt").exists());
+        assert_eq!(fs::read(target.join("old.txt")).unwrap(), b"old");
+    }
+
+    /// swap 在 target 不存在/为空时也要能工作（首次安装）
+    #[test]
+    fn swap_dir_children_handles_missing_target() {
+        let base = std::env::temp_dir().join("prego-swap-new");
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("target");
+        let staged = base.join("staged");
+        let backup = base.join("backup");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("a.txt"), b"a").unwrap();
+
+        swap_dir_children(&target, &staged, &backup).unwrap();
+        assert!(target.join("a.txt").is_file());
+        assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"a");
     }
 }

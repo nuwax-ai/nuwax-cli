@@ -228,9 +228,8 @@ async fn install_staged(
     // 7. 停旧服务
     stop_if_running(reg).await;
 
-    // 8. 数据目录：有数据包 → 合并私有包 + 原子替换；否则保留已有 / 新建空目录
+    // 8. 数据目录：有数据包 → 合并私有包 + 替换内容；否则保留已有 / 新建空目录
     let data_dir = reg.data_dir();
-    let swapped = staged_data.is_some();
     let backup = if let Some(sd) = &staged_data {
         replace_data_with_staging(reg, sd).await?
     } else {
@@ -247,20 +246,21 @@ async fn install_staged(
         None
     };
 
-    let rollback_data = |data_dir: &Path, backup: &Option<PathBuf>, swapped: bool| {
-        if !swapped {
-            return;
-        }
-        let _ = fs::remove_dir_all(data_dir);
-        if let Some(b) = backup {
-            let _ = fs::rename(b, data_dir);
+    let rollback_data = |data_dir: &Path, backup: &Option<PathBuf>| {
+        if let Some(b) = backup
+            && let Ok(entries) = fs::read_dir(b)
+        {
+            for entry in entries.flatten() {
+                let target = data_dir.join(entry.file_name());
+                let _ = bundle::restore_dir_children(&target, &entry.path());
+            }
         }
     };
 
     // 9. 写入 compose 源（src/）—— 失败则回滚数据替换
     let src_dir = staging.join("src");
     if let Err(e) = bundle::copy_src_tree(&src_dir, reg.root()) {
-        rollback_data(&data_dir, &backup, swapped);
+        rollback_data(&data_dir, &backup);
         return Err(e);
     }
     if !reg.env_path().is_file() {
@@ -274,7 +274,7 @@ async fn install_staged(
                 reg.env_path().display()
             );
         } else {
-            rollback_data(&data_dir, &backup, swapped);
+            rollback_data(&data_dir, &backup);
             bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
         }
     }
@@ -439,20 +439,23 @@ async fn replace_data_with_staging(
         }
     }
 
-    // 原子替换 data/（失败回滚）
+    // 按顶层子目录（verdaccio / devpi）做内容交换：**保留挂载点目录本身的 inode**，
+    // 不整体 rename 替换 data/（macOS/OrbStack 文件共享层可能仍把路径解析到旧 inode，
+    // 导致新容器看不到新数据）。
     let backup = reg
         .root()
         .join(format!("{}{}", consts::BACKUP_PREFIX, now_marker()));
     let had_old = data_dir.exists();
-    if had_old {
-        fs::rename(&data_dir, &backup)
-            .with_context(|| format!("移动旧数据到备份失败: {}", data_dir.display()))?;
-    }
-    if let Err(e) = fs::rename(staged_data, &data_dir) {
-        if had_old {
-            let _ = fs::rename(&backup, &data_dir);
-        }
-        return Err(e).with_context(|| format!("替换数据目录失败: {}", data_dir.display()));
+    fs::create_dir_all(&data_dir)
+        .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+
+    for entry in fs::read_dir(staged_data)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let target = data_dir.join(&name);
+        let backup_sub = backup.join(&name);
+        bundle::swap_dir_children(&target, &entry.path(), &backup_sub)
+            .with_context(|| format!("替换数据内容失败: {}", target.display()))?;
     }
     Ok(had_old.then_some(backup))
 }
