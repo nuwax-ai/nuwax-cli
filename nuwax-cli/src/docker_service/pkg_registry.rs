@@ -87,6 +87,40 @@ impl PkgRegistry {
             .context("重启包私服失败")
     }
 
+    /// 等待两个服务容器变为 healthy（默认 compose 中容器名固定）
+    pub async fn wait_healthy(&self, timeout_secs: u64) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        loop {
+            let mut all_healthy = true;
+            for name in ["packages-registry-verdaccio", "packages-registry-devpi"] {
+                let out = tokio::process::Command::new("docker")
+                    .args(["inspect", "-f", "{{.State.Health.Status}}", name])
+                    .output()
+                    .await;
+                let status = match out {
+                    Ok(o) if o.status.success() => {
+                        String::from_utf8_lossy(&o.stdout).trim().to_string()
+                    }
+                    _ => "missing".to_string(),
+                };
+                if status != "healthy" {
+                    all_healthy = false;
+                    break;
+                }
+            }
+            if all_healthy {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "等待包私服健康检查超时（{}s）。排查: docker logs packages-registry-devpi / packages-registry-verdaccio",
+                    timeout_secs
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
     /// 查询服务状态
     pub async fn status(&self) -> Result<Vec<ServiceInfo>> {
         self.manager

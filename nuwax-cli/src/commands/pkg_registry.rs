@@ -677,8 +677,12 @@ async fn install_staged(
         return Err(e);
     }
 
-    // 12. 启动（失败回滚数据与配置；若覆盖旧安装则尝试用旧配置恢复服务）
-    if let Err(e) = reg.up().await {
+    // 12. 启动并等待 healthy（失败回滚数据与配置；若覆盖旧安装则尝试用旧配置恢复服务）
+    let start_result = match reg.up().await {
+        Ok(()) => reg.wait_healthy(180).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = start_result {
         rollback(&data_dir, &backup);
         if backup.is_some() && reg.compose_path().exists() && reg.env_path().exists() {
             let _ = reg.up().await;
@@ -784,7 +788,11 @@ async fn update_package_staged(
     }
 
     // docker compose up -d 会按配置变化重建容器；数据卷不变
-    if let Err(e) = reg.up().await {
+    let start_result = match reg.up().await {
+        Ok(()) => reg.wait_healthy(180).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = start_result {
         restore_src_snapshot(reg.root(), &src_backup, &saved_src);
         let _ = reg.up().await;
         return Err(e).context("启动更新后的包私服失败，已回滚配置");
@@ -846,7 +854,11 @@ async fn update_data_staged(
     let data_dir = reg.data_dir();
     let backup = replace_data_with_staging(reg, &staged_data).await?;
 
-    if let Err(e) = reg.up().await {
+    let start_result = match reg.up().await {
+        Ok(()) => reg.wait_healthy(180).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = start_result {
         if let Some(b) = &backup {
             restore_data_backup(&data_dir, b);
             let _ = reg.up().await;
@@ -1209,7 +1221,8 @@ async fn start() -> Result<()> {
     let reg = PkgRegistry::new()?;
     reg.ensure_installed()?;
     reg.up().await?;
-    println!("✅ 包私服已启动");
+    reg.wait_healthy(180).await?;
+    println!("✅ 包私服已启动并健康就绪");
     Ok(())
 }
 
