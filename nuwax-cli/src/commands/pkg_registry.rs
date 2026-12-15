@@ -347,6 +347,10 @@ async fn update_package_staged(
         verify_devpi_entrypoint(&devpi_img.image, &manifest.devpi_entrypoint_sha256)?;
     }
 
+    // 先停服务再重写 compose 源：镜像/配置（mounted 的 verdaccio config 等）要重新加载，
+    // 仅靠 compose up -d 在 compose 规格未变时不会重建容器
+    stop_if_running(reg).await;
+
     // 只重写 compose 源（src/），数据目录原样保留；已有 .env.offline 不覆盖
     bundle::copy_src_tree(&staging.join("src"), reg.root())?;
     if !reg.env_path().is_file() {
@@ -457,7 +461,12 @@ async fn replace_data_with_staging(
         bundle::swap_dir_children(&target, &entry.path(), &backup_sub)
             .with_context(|| format!("替换数据内容失败: {}", target.display()))?;
     }
-    Ok(had_old.then_some(backup))
+    if !had_old {
+        // 首次安装没有旧数据可备份，清掉 swap 建出来的空 backup 目录
+        let _ = fs::remove_dir_all(&backup);
+        return Ok(None);
+    }
+    Ok(Some(backup))
 }
 
 /// 把 `--mode` 写进 `.env.offline`（同时联动 `VERDACCIO_CONFIG` 两档配置）
@@ -609,8 +618,11 @@ async fn verify(bundle_path: Option<&Path>) -> Result<()> {
 
 async fn uninstall(purge_data: bool) -> Result<()> {
     let reg = PkgRegistry::new()?;
-    if reg.compose_path().is_file() {
-        reg.down().await?;
+    if reg.compose_path().is_file()
+        && reg.env_path().is_file()
+        && let Err(e) = reg.down().await
+    {
+        warn!("停止包私服失败（继续卸载）: {e:#}");
     }
     if purge_data {
         let data = reg.data_dir();
