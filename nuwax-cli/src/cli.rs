@@ -232,21 +232,42 @@ pub enum PkgRegistryCommand {
         /// Registry mode: offline (default, zero egress) or online (upstream fallback)
         #[arg(long, value_parser = ["offline", "online"])]
         mode: Option<String>,
-        /// Force overwrite (reserved)
+        /// npm (Verdaccio) host port
+        #[arg(long)]
+        verdaccio_port: Option<u16>,
+        /// PyPI (devpi) host port
+        #[arg(long)]
+        devpi_port: Option<u16>,
+        /// Custom devpi root password (default: random generated)
+        #[arg(long)]
+        password: Option<String>,
+        /// Allow installing over an existing installation (data preserved)
         #[arg(long)]
         force: bool,
+        /// Allow bundle architecture to differ from host architecture (debug only)
+        #[arg(long)]
+        allow_arch_mismatch: bool,
     },
     /// Update registry software package (reload images + rewrite compose source; data preserved)
     Update {
         /// Path to the registry software package (.tar.gz, kind=registry)
         #[arg(long)]
         package: PathBuf,
+        /// Allow bundle architecture to differ from host architecture (debug only)
+        #[arg(long)]
+        allow_arch_mismatch: bool,
     },
     /// Update cached offline data only (from a data package, kind=data)
     UpdateData {
         /// Path to the offline data package (.tar.gz, kind=data)
         #[arg(long)]
         bundle: PathBuf,
+        /// Number of old data backups to keep (default 3; 0 = keep all)
+        #[arg(long, default_value_t = 3)]
+        keep_backups: usize,
+        /// Allow bundle architecture to differ from host architecture (debug only)
+        #[arg(long)]
+        allow_arch_mismatch: bool,
     },
     /// Export cached offline data as a data package (kind=data) for distribution
     Export {
@@ -279,6 +300,26 @@ pub enum PkgRegistryCommand {
         /// Also delete the data directory (cached packages are lost)
         #[arg(long)]
         purge_data: bool,
+    },
+    /// Diagnose registry environment and configuration
+    Doctor,
+    /// Integrate the registry into a Docker Compose platform (patch platform .env / rcoder config)
+    Env {
+        /// Apply integration to platform files
+        #[arg(long)]
+        apply: bool,
+        /// Remove integration from platform files
+        #[arg(long)]
+        remove: bool,
+        /// Show integration status (default when no action is given)
+        #[arg(long)]
+        status: bool,
+        /// Platform docker directory (default ./docker)
+        #[arg(long, default_value = "./docker")]
+        platform_dir: PathBuf,
+        /// Host/IP used by platform containers to reach the registry (default auto-detect / existing)
+        #[arg(long)]
+        host: Option<String>,
     },
 }
 

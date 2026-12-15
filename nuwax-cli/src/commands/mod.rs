@@ -8,6 +8,7 @@ pub mod diff_sql;
 pub mod docker_service;
 pub mod ducker;
 pub mod pkg_registry;
+pub mod pkg_registry_env;
 pub mod status;
 pub mod update;
 

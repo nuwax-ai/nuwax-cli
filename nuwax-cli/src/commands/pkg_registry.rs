@@ -14,13 +14,16 @@
 
 use anyhow::{Context, Result, bail};
 use client_core::constants::pkg_registry as consts;
+use std::collections::HashMap;
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 use crate::cli::PkgRegistryCommand;
+use crate::commands::pkg_registry_env::run_env;
 use crate::docker_service::pkg_registry::PkgRegistry;
 use crate::utils::pkg_registry_bundle as bundle;
 
@@ -32,10 +35,33 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             package,
             data,
             mode,
+            verdaccio_port,
+            devpi_port,
+            password,
             force,
-        } => install(&package, data.as_deref(), mode.as_deref(), force).await,
-        PkgRegistryCommand::Update { package } => update_package(&package).await,
-        PkgRegistryCommand::UpdateData { bundle } => update_data(&bundle).await,
+            allow_arch_mismatch,
+        } => {
+            install(
+                &package,
+                data.as_deref(),
+                mode.as_deref(),
+                verdaccio_port,
+                devpi_port,
+                password.as_deref(),
+                force,
+                allow_arch_mismatch,
+            )
+            .await
+        }
+        PkgRegistryCommand::Update {
+            package,
+            allow_arch_mismatch,
+        } => update_package(&package, allow_arch_mismatch).await,
+        PkgRegistryCommand::UpdateData {
+            bundle,
+            keep_backups,
+            allow_arch_mismatch,
+        } => update_data(&bundle, keep_backups, allow_arch_mismatch).await,
         PkgRegistryCommand::Export {
             out_dir,
             data_rev,
@@ -47,6 +73,14 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
         PkgRegistryCommand::Restart => restart().await,
         PkgRegistryCommand::Verify { bundle: path } => verify(path.as_deref()).await,
         PkgRegistryCommand::Uninstall { purge_data } => uninstall(purge_data).await,
+        PkgRegistryCommand::Doctor => doctor().await,
+        PkgRegistryCommand::Env {
+            apply,
+            remove,
+            status,
+            platform_dir,
+            host,
+        } => run_env(apply, remove, status, &platform_dir, host.as_deref()),
     }
 }
 
@@ -101,6 +135,165 @@ fn now_marker() -> String {
         .to_string()
 }
 
+fn random_password() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn check_bundle_arch(manifest: &bundle::BundleManifest, allow_mismatch: bool) -> Result<()> {
+    let arch = manifest.arch.trim();
+    if arch.is_empty() {
+        return Ok(());
+    }
+    let host = host_arch();
+    if arch != host {
+        if allow_mismatch {
+            warn!("bundle 架构 {arch} 与当前主机架构 {host} 不一致（已允许，仅建议调试使用）");
+            return Ok(());
+        }
+        bail!(
+            "bundle 架构 {arch} 与当前主机架构 {host} 不一致；请使用对应架构的包，\
+             如确需跨架构调试请追加 --allow-arch-mismatch"
+        );
+    }
+    Ok(())
+}
+
+fn read_env_map(env_path: &Path) -> HashMap<String, String> {
+    fs::read_to_string(env_path)
+        .map(|content| {
+            content
+                .lines()
+                .filter_map(|line| {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        return None;
+                    }
+                    let (k, v) = line.split_once('=')?;
+                    Some((k.trim().to_string(), v.trim().trim_matches('"').to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_env_values(env_path: &Path, updates: &[(String, String)]) -> Result<()> {
+    let content = fs::read_to_string(env_path)
+        .with_context(|| format!("读取配置失败: {}", env_path.display()))?;
+    let mut handled: HashMap<&str, &str> = updates
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut out = String::new();
+    for line in content.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+        if let Some((_, value)) = updates.iter().find(|(k, _)| k == key) {
+            out.push_str(&format!("{key}={value}\n"));
+            handled.remove(key);
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for (k, v) in updates {
+        if handled.remove(k.as_str()).is_some() {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+    }
+    fs::write(env_path, out).with_context(|| format!("写入配置失败: {}", env_path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions(_path: &Path) {}
+
+fn write_verdaccio_htpasswd(path: &Path, user: &str, password: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建 htpasswd 目录失败: {}", parent.display()))?;
+    }
+    let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)
+        .context("生成 Verdaccio htpasswd(bcrypt) 失败")?;
+    // 兼容 Apache/Node bcrypt：$2b$ 与 $2y$ 校验等价，沿用常见 $2y$ 前缀
+    let hash = hash.replacen("$2b$", "$2y$", 1);
+    fs::write(path, format!("{user}:{hash}\n"))
+        .with_context(|| format!("写入 htpasswd 失败: {}", path.display()))?;
+    restrict_file_permissions(path);
+    Ok(())
+}
+
+fn write_credentials_file(path: &Path, lines: &[(String, String)]) -> Result<()> {
+    let body: String = lines.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    fs::write(path, body).with_context(|| format!("写入凭据文件失败: {}", path.display()))?;
+    restrict_file_permissions(path);
+    Ok(())
+}
+
+fn cleanup_stale_staging(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let max_age = Duration::from_secs(24 * 3600);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(consts::STAGING_PREFIX) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().unwrap_or_default() > max_age
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn cleanup_old_backups(root: &Path, keep: usize) -> Result<()> {
+    if keep == 0 {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(_) => return Ok(()),
+    };
+    let mut backups: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(consts::BACKUP_PREFIX) {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    backups.sort_by(|a, b| a.0.cmp(&b.0));
+    if backups.len() <= keep {
+        return Ok(());
+    }
+    let remove_count = backups.len() - keep;
+    for (name, path) in backups.into_iter().take(remove_count) {
+        match fs::remove_dir_all(&path) {
+            Ok(()) => println!("已清理旧数据备份: {name}"),
+            Err(e) => warn!("清理旧数据备份失败 {name}: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
 /// 在私服根目录下创建暂存目录（与目标 data 同盘 → rename 原子）
 fn make_staging(reg: &PkgRegistry) -> Result<PathBuf> {
     let staging = reg
@@ -112,6 +305,117 @@ fn make_staging(reg: &PkgRegistry) -> Result<PathBuf> {
     fs::create_dir_all(&staging)
         .with_context(|| format!("创建暂存目录失败: {}", staging.display()))?;
     Ok(staging)
+}
+
+/// 首次安装时基于 .env.offline.example 生成 .env.offline：
+/// 自动填入随机 DEVPI_ROOT_PASSWORD，并收紧文件权限为 0600。
+fn write_env_from_example(example: &Path, env_path: &Path) -> Result<()> {
+    let content = fs::read_to_string(example)
+        .with_context(|| format!("读取配置模板失败: {}", example.display()))?;
+    let pw = uuid::Uuid::new_v4().simple().to_string();
+    let mut out = String::new();
+    let mut saw = false;
+    for line in content.lines() {
+        if line.starts_with("DEVPI_ROOT_PASSWORD=") {
+            out.push_str(&format!("DEVPI_ROOT_PASSWORD={pw}\n"));
+            saw = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !saw {
+        out.push_str(&format!("DEVPI_ROOT_PASSWORD={pw}\n"));
+    }
+    fs::write(env_path, out).with_context(|| format!("写入配置失败: {}", env_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(env_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 从备份目录恢复数据目录（回滚用）
+fn restore_data_backup(data_dir: &Path, backup: &Path) {
+    let mut restored = false;
+    if let Ok(entries) = fs::read_dir(backup) {
+        for entry in entries.flatten() {
+            let target = data_dir.join(entry.file_name());
+            match bundle::restore_dir_children(&target, &entry.path()) {
+                Ok(()) => restored = true,
+                Err(e) => warn!("回滚数据项失败 {}: {e:#}", target.display()),
+            }
+        }
+    }
+    if restored {
+        println!("已回滚数据到备份: {}", backup.display());
+    } else {
+        warn!("数据回滚未恢复任何内容: {}", backup.display());
+    }
+}
+
+fn collect_src_files(src: &Path, rel_prefix: &str, out: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            if name == "data" {
+                continue;
+            }
+            collect_src_files(&entry.path(), &rel, out)?;
+        } else if ty.is_file() {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// 备份会被 copy_src_tree 覆盖的现有 src 文件（跳过客户保留文件）
+fn snapshot_src_files(src: &Path, root: &Path, backup: &Path) -> Result<Vec<String>> {
+    if !src.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut rels = Vec::new();
+    collect_src_files(src, "", &mut rels)?;
+    let mut saved = Vec::new();
+    for rel in rels {
+        if (rel == ".env.offline" || rel == "config/verdaccio/htpasswd") && root.join(&rel).exists()
+        {
+            continue;
+        }
+        let target = root.join(&rel);
+        if target.is_file() {
+            let b = backup.join(&rel);
+            if let Some(parent) = b.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&target, &b).with_context(|| {
+                format!("备份配置失败: {} -> {}", target.display(), b.display())
+            })?;
+            saved.push(rel);
+        }
+    }
+    Ok(saved)
+}
+
+fn restore_src_snapshot(root: &Path, backup: &Path, saved: &[String]) {
+    for rel in saved {
+        let from = backup.join(rel);
+        let to = root.join(rel);
+        if let Some(parent) = to.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::copy(&from, &to) {
+            warn!("回滚配置文件失败 {}: {e:#}", to.display());
+        }
+    }
 }
 
 /// 校验 sha256 + manifest + 归档路径安全，返回 manifest
@@ -140,11 +444,16 @@ async fn stop_if_running(reg: &PkgRegistry) {
 }
 
 /// 首次安装：软件包（images + src）+ 可选数据包（data）
+#[allow(clippy::too_many_arguments)]
 async fn install(
     package_path: &Path,
     data_path: Option<&Path>,
     mode: Option<&str>,
-    _force: bool,
+    verdaccio_port: Option<u16>,
+    devpi_port: Option<u16>,
+    password: Option<&str>,
+    force: bool,
+    allow_arch_mismatch: bool,
 ) -> Result<()> {
     if let Some(m) = mode
         && m != "offline"
@@ -164,6 +473,7 @@ async fn install(
     if manifest.images.is_empty() {
         bail!("软件包 manifest 未声明任何镜像（images 为空）");
     }
+    check_bundle_arch(&manifest, allow_arch_mismatch)?;
     if let Some(d) = data_path {
         let dm = verify_bundle_file(d)?;
         if !dm.is_data() {
@@ -172,10 +482,17 @@ async fn install(
                  请分别传入: --package <软件包> --data <数据包>"
             );
         }
+        check_bundle_arch(&dm, allow_arch_mismatch)?;
     }
 
     // 2. 根目录 + 权限预检
     let reg = PkgRegistry::new()?;
+    if !force && reg.compose_path().is_file() && reg.env_path().is_file() {
+        bail!(
+            "包私服已安装（{}）。\n  升级请使用: nuwax-cli pkg-registry update --package <软件包>（或 update-data 更新数据）\n  重新安装请追加 --force（保留数据，覆盖配置/镜像）",
+            reg.root().display()
+        );
+    }
     let root = reg.root().to_path_buf();
     fs::create_dir_all(&root).with_context(|| format!("创建私服目录失败: {}", root.display()))?;
     ensure_writable(&root)?;
@@ -184,13 +501,27 @@ async fn install(
         ensure_writable(&data_dir)?;
     }
 
+    cleanup_stale_staging(&root);
+
     // 3. 暂存 + 执行
     let staging = make_staging(&reg)?;
-    let result = install_staged(&reg, &manifest, package_path, data_path, &staging, mode).await;
+    let result = install_staged(
+        &reg,
+        &manifest,
+        package_path,
+        data_path,
+        &staging,
+        mode,
+        verdaccio_port,
+        devpi_port,
+        password,
+    )
+    .await;
     let _ = fs::remove_dir_all(&staging);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_staged(
     reg: &PkgRegistry,
     manifest: &bundle::BundleManifest,
@@ -198,6 +529,9 @@ async fn install_staged(
     data_path: Option<&Path>,
     staging: &Path,
     mode: Option<&str>,
+    verdaccio_port: Option<u16>,
+    devpi_port: Option<u16>,
+    password: Option<&str>,
 ) -> Result<()> {
     // 4. 解包软件包（tar 保留 mode）
     bundle::extract_bundle(package_path, staging)?;
@@ -212,7 +546,11 @@ async fn install_staged(
         info!("镜像已载入: {} ({})", img.tar, loaded);
     }
     if let Some(devpi_img) = manifest.images.iter().find(|i| i.image.contains("devpi")) {
-        verify_devpi_entrypoint(&devpi_img.image, &manifest.devpi_entrypoint_sha256)?;
+        verify_devpi_scripts(
+            &devpi_img.image,
+            &manifest.devpi_entrypoint_sha256,
+            &manifest.devpi_root_reset_sha256,
+        )?;
     }
 
     // 6. 若提供数据包：解包到 staging 并做完整性校验（在任何破坏性动作之前）
@@ -251,58 +589,118 @@ async fn install_staged(
         None
     };
 
-    let rollback_data = |data_dir: &Path, backup: &Option<PathBuf>| {
-        if let Some(b) = backup
-            && let Ok(entries) = fs::read_dir(b)
-        {
-            for entry in entries.flatten() {
-                let target = data_dir.join(entry.file_name());
-                let _ = bundle::restore_dir_children(&target, &entry.path());
-            }
-        }
-    };
-
-    // 9. 写入 compose 源（src/）—— 失败则回滚数据替换
+    // 9. 写入 compose 源（src/）—— 失败则回滚数据与已覆盖的配置文件
     let src_dir = staging.join("src");
+    let src_backup = staging.join("src-backup");
+    let env_existed_before = reg.env_path().is_file();
+    let htpasswd_path = reg.root().join("config").join("verdaccio").join("htpasswd");
+    let htpasswd_existed = htpasswd_path.is_file();
+    let saved_src = snapshot_src_files(&src_dir, reg.root(), &src_backup)?;
+    let rollback = |data_dir: &Path, backup: &Option<PathBuf>| {
+        if let Some(b) = backup {
+            restore_data_backup(data_dir, b);
+        }
+        restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+    };
     if let Err(e) = bundle::copy_src_tree(&src_dir, reg.root()) {
-        rollback_data(&data_dir, &backup);
+        rollback(&data_dir, &backup);
         return Err(e);
     }
     if !reg.env_path().is_file() {
         // 包里只带 .env.offline.example（真实 .env.offline 不入库/随客户改），首次安装时生成
         let example = reg.root().join(".env.offline.example");
         if example.is_file() {
-            fs::copy(&example, reg.env_path())
-                .context("从 .env.offline.example 生成 .env.offline 失败")?;
+            if let Err(e) = write_env_from_example(&example, &reg.env_path()) {
+                rollback(&data_dir, &backup);
+                return Err(e);
+            }
             println!(
-                "已从 .env.offline.example 生成 {}\n   请按需修改其中的端口与 DEVPI_ROOT_PASSWORD",
+                "已从 .env.offline.example 生成 {}（已自动生成随机 DEVPI_ROOT_PASSWORD，权限 0600）\n   请查看并按需修改端口等配置",
                 reg.env_path().display()
             );
         } else {
-            rollback_data(&data_dir, &backup);
+            rollback(&data_dir, &backup);
             bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
         }
     }
 
-    // 10. --mode 覆盖（仅显式传入时）
-    if let Some(m) = mode {
-        apply_mode(&reg.env_path(), m)?;
+    // 10. --mode / 端口 / 密码覆盖（仅显式传入时）
+    let mut env_updates: Vec<(String, String)> = Vec::new();
+    if let Some(p) = verdaccio_port {
+        env_updates.push(("VERDACCIO_PORT".to_string(), p.to_string()));
     }
+    if let Some(p) = devpi_port {
+        env_updates.push(("DEVPI_PORT".to_string(), p.to_string()));
+    }
+    if let Some(p) = password {
+        env_updates.push(("DEVPI_ROOT_PASSWORD".to_string(), p.to_string()));
+    }
+    if !env_updates.is_empty()
+        && let Err(e) = set_env_values(&reg.env_path(), &env_updates)
+    {
+        rollback(&data_dir, &backup);
+        return Err(e);
+    }
+    if let Some(m) = mode
+        && let Err(e) = apply_mode(&reg.env_path(), m)
+    {
+        rollback(&data_dir, &backup);
+        return Err(e);
+    }
+
+    // 10.5 首次安装：自动生成 Verdaccio 发布账号（随机密码，仅存 bcrypt 哈希）与 .credentials（0600）
+    let mut credentials_lines: Vec<(String, String)> = Vec::new();
+    if !htpasswd_existed {
+        let vuser = "nuwax".to_string();
+        let vpass = random_password();
+        if let Err(e) = write_verdaccio_htpasswd(&htpasswd_path, &vuser, &vpass) {
+            rollback(&data_dir, &backup);
+            return Err(e);
+        }
+        credentials_lines.push(("VERDACCIO_USER".to_string(), vuser));
+        credentials_lines.push(("VERDACCIO_PASSWORD".to_string(), vpass));
+    }
+    if let Some(pw) = read_env_map(&reg.env_path()).get("DEVPI_ROOT_PASSWORD")
+        && !pw.is_empty()
+    {
+        credentials_lines.push(("DEVPI_ROOT_PASSWORD".to_string(), pw.clone()));
+    }
+    let fresh_credentials = !env_existed_before || !htpasswd_existed;
 
     // 11. 落盘软件包 manifest（供 verify 使用）
     let staged_manifest = staging.join("manifest.json");
-    if staged_manifest.is_file() {
-        fs::copy(&staged_manifest, reg.root().join("manifest.json"))
-            .context("写入已安装 manifest.json 失败")?;
+    if staged_manifest.is_file()
+        && let Err(e) = fs::copy(&staged_manifest, reg.root().join("manifest.json"))
+            .with_context(|| "写入已安装 manifest.json 失败")
+    {
+        rollback(&data_dir, &backup);
+        return Err(e);
     }
 
-    // 12. 启动
-    reg.up().await?;
+    // 12. 启动（失败回滚数据与配置；若覆盖旧安装则尝试用旧配置恢复服务）
+    if let Err(e) = reg.up().await {
+        rollback(&data_dir, &backup);
+        if backup.is_some() && reg.compose_path().exists() && reg.env_path().exists() {
+            let _ = reg.up().await;
+        }
+        return Err(e).context("启动包私服失败，已回滚数据/配置");
+    }
     println!(
         "✅ 包私服已启动 (project={}, dir={})",
         consts::PROJECT_NAME,
         reg.root().display()
     );
+    if fresh_credentials
+        && !credentials_lines.is_empty()
+        && let Err(e) = write_credentials_file(&reg.root().join(".credentials"), &credentials_lines)
+    {
+        warn!("写入初始凭据文件失败（可稍后手动重置密码）: {e:#}");
+    } else if fresh_credentials && !credentials_lines.is_empty() {
+        println!(
+            "初始凭据已保存: {}（权限 0600，含 Verdaccio 发布账号与 devpi root 密码）",
+            reg.root().join(".credentials").display()
+        );
+    }
     if let Some(b) = &backup {
         println!("   旧数据已备份到: {}", b.display());
     }
@@ -310,7 +708,7 @@ async fn install_staged(
 }
 
 /// 软件包更新：重载镜像 + 重写 compose 源（数据目录原样保留）
-async fn update_package(package_path: &Path) -> Result<()> {
+async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Result<()> {
     let manifest = verify_bundle_file(package_path)?;
     if manifest.is_data() {
         bail!(
@@ -321,10 +719,12 @@ async fn update_package(package_path: &Path) -> Result<()> {
     if manifest.images.is_empty() {
         bail!("软件包 manifest 未声明任何镜像（images 为空）");
     }
+    check_bundle_arch(&manifest, allow_arch_mismatch)?;
 
     let reg = PkgRegistry::new()?;
     reg.ensure_installed()?;
     ensure_writable(reg.root())?;
+    cleanup_stale_staging(reg.root());
 
     let staging = make_staging(&reg)?;
     let result = update_package_staged(&reg, &manifest, package_path, &staging).await;
@@ -349,27 +749,46 @@ async fn update_package_staged(
         info!("镜像已载入: {} ({})", img.tar, loaded);
     }
     if let Some(devpi_img) = manifest.images.iter().find(|i| i.image.contains("devpi")) {
-        verify_devpi_entrypoint(&devpi_img.image, &manifest.devpi_entrypoint_sha256)?;
+        verify_devpi_scripts(
+            &devpi_img.image,
+            &manifest.devpi_entrypoint_sha256,
+            &manifest.devpi_root_reset_sha256,
+        )?;
     }
+
+    // 先备份可能被覆盖的 src 文件（失败回滚）
+    let src_dir = staging.join("src");
+    let src_backup = staging.join("src-backup");
+    let saved_src = snapshot_src_files(&src_dir, reg.root(), &src_backup)?;
 
     // 先停服务再重写 compose 源：镜像/配置（mounted 的 verdaccio config 等）要重新加载，
     // 仅靠 compose up -d 在 compose 规格未变时不会重建容器
     stop_if_running(reg).await;
 
-    // 只重写 compose 源（src/），数据目录原样保留；已有 .env.offline 不覆盖
-    bundle::copy_src_tree(&staging.join("src"), reg.root())?;
-    if !reg.env_path().is_file() {
-        bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
-    }
-
-    let staged_manifest = staging.join("manifest.json");
-    if staged_manifest.is_file() {
-        fs::copy(&staged_manifest, reg.root().join("manifest.json"))
-            .context("写入已安装 manifest.json 失败")?;
+    // 只重写 compose 源（src/），数据目录原样保留；已有 .env.offline/htpasswd 不覆盖
+    let write_result: Result<()> = (|| {
+        bundle::copy_src_tree(&src_dir, reg.root())?;
+        if !reg.env_path().is_file() {
+            bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
+        }
+        let staged_manifest = staging.join("manifest.json");
+        if staged_manifest.is_file() {
+            fs::copy(&staged_manifest, reg.root().join("manifest.json"))
+                .context("写入已安装 manifest.json 失败")?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+        return Err(e);
     }
 
     // docker compose up -d 会按配置变化重建容器；数据卷不变
-    reg.up().await?;
+    if let Err(e) = reg.up().await {
+        restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+        let _ = reg.up().await;
+        return Err(e).context("启动更新后的包私服失败，已回滚配置");
+    }
     println!(
         "✅ 镜像仓库软件已更新（数据未改动）version={} arch={}",
         manifest.bundle_version, manifest.arch
@@ -378,7 +797,11 @@ async fn update_package_staged(
 }
 
 /// 数据包更新：只替换 data/（不动镜像、src、.env、已安装 manifest）
-async fn update_data(bundle_path: &Path) -> Result<()> {
+async fn update_data(
+    bundle_path: &Path,
+    keep_backups: usize,
+    allow_arch_mismatch: bool,
+) -> Result<()> {
     let manifest = verify_bundle_file(bundle_path)?;
     if !manifest.is_data() {
         bail!(
@@ -386,6 +809,7 @@ async fn update_data(bundle_path: &Path) -> Result<()> {
              软件包请使用: nuwax-cli pkg-registry install --package <path> 或 update --package <path>"
         );
     }
+    check_bundle_arch(&manifest, allow_arch_mismatch)?;
 
     let reg = PkgRegistry::new()?;
     reg.ensure_installed()?;
@@ -393,10 +817,14 @@ async fn update_data(bundle_path: &Path) -> Result<()> {
     if data_dir.exists() {
         ensure_writable(&data_dir)?;
     }
+    cleanup_stale_staging(reg.root());
 
     let staging = make_staging(&reg)?;
     let result = update_data_staged(&reg, &manifest, bundle_path, &staging).await;
     let _ = fs::remove_dir_all(&staging);
+    if result.is_ok() {
+        cleanup_old_backups(reg.root(), keep_backups)?;
+    }
     result
 }
 
@@ -415,9 +843,16 @@ async fn update_data_staged(
     );
 
     stop_if_running(reg).await;
+    let data_dir = reg.data_dir();
     let backup = replace_data_with_staging(reg, &staged_data).await?;
 
-    reg.up().await?;
+    if let Err(e) = reg.up().await {
+        if let Some(b) = &backup {
+            restore_data_backup(&data_dir, b);
+            let _ = reg.up().await;
+        }
+        return Err(e).context("更新数据后启动私服失败，已尝试回滚旧数据");
+    }
     println!(
         "✅ 离线数据已更新（仅替换 data/，镜像与配置未改动）data_rev={}",
         manifest.data_rev
@@ -524,25 +959,20 @@ async fn replace_data_with_staging(
     Ok(Some(backup))
 }
 
-/// 把 `--mode` 写进 `.env.offline`（同时联动 `VERDACCIO_CONFIG` 两档配置）
+/// 把 `--mode` 写进 `.env.offline`（REGISTRY_MODE 同时驱动 verdaccio 配置与 devpi 模式）。
+/// 兼容旧环境：旧版本遗留的 `VERDACCIO_CONFIG=` 行会被移除（新 compose 不再使用该变量）。
 fn apply_mode(env_path: &Path, mode: &str) -> Result<()> {
     let content = fs::read_to_string(env_path)
         .with_context(|| format!("读取配置失败: {}", env_path.display()))?;
-    let config_file = if mode == "offline" {
-        "config-offline.yaml"
-    } else {
-        "config.yaml"
-    };
     let mut out = String::new();
     let mut saw_mode = false;
-    let mut saw_config = false;
     for line in content.lines() {
         if line.starts_with("REGISTRY_MODE=") {
             out.push_str(&format!("REGISTRY_MODE={mode}\n"));
             saw_mode = true;
         } else if line.starts_with("VERDACCIO_CONFIG=") {
-            out.push_str(&format!("VERDACCIO_CONFIG={config_file}\n"));
-            saw_config = true;
+            // 旧版遗留字段：新 compose 改用 config-${REGISTRY_MODE}.yaml 自动选择，移除避免误解
+            continue;
         } else {
             out.push_str(line);
             out.push('\n');
@@ -551,47 +981,59 @@ fn apply_mode(env_path: &Path, mode: &str) -> Result<()> {
     if !saw_mode {
         out.push_str(&format!("REGISTRY_MODE={mode}\n"));
     }
-    if !saw_config {
-        out.push_str(&format!("VERDACCIO_CONFIG={config_file}\n"));
-    }
     fs::write(env_path, out).with_context(|| format!("写入配置失败: {}", env_path.display()))?;
     Ok(())
 }
 
-/// 校验 devpi 镜像内 entrypoint 与 manifest 记录一致
-fn verify_devpi_entrypoint(image: &str, expected_sha: &str) -> Result<()> {
-    if expected_sha.trim().is_empty() {
-        warn!("manifest 未提供 devpi entrypoint 校验和，跳过版本自检");
-        return Ok(());
-    }
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--entrypoint",
-            "sha256sum",
-            image,
+/// 校验 devpi 镜像内脚本与 manifest 记录一致（entrypoint.sh + devpi-root-reset.py）
+fn verify_devpi_scripts(
+    image: &str,
+    expected_entrypoint_sha: &str,
+    expected_reset_sha: &str,
+) -> Result<()> {
+    let checks = [
+        (
+            "entrypoint",
             "/usr/local/bin/entrypoint.sh",
-        ])
-        .output()
-        .context("执行 devpi entrypoint 自检失败（docker run）")?;
-    if !output.status.success() {
-        bail!(
-            "devpi entrypoint 自检失败: docker 退出码 {:?}\n{}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            expected_entrypoint_sha,
+        ),
+        (
+            "devpi-root-reset.py",
+            "/usr/local/bin/devpi-root-reset.py",
+            expected_reset_sha,
+        ),
+    ];
+    let mut checked_any = false;
+    for (label, path, expected) in checks {
+        if expected.trim().is_empty() {
+            continue;
+        }
+        checked_any = true;
+        let output = Command::new("docker")
+            .args(["run", "--rm", "--entrypoint", "sha256sum", image, path])
+            .output()
+            .with_context(|| format!("执行 devpi {label} 自检失败（docker run）"))?;
+        if !output.status.success() {
+            bail!(
+                "devpi {label} 自检失败: docker 退出码 {:?}\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let actual = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if actual != expected {
+            bail!(
+                "devpi 镜像内 {label} 与 manifest 不一致 —— 镜像可能在修改脚本之前构建\n  \
+                 期望: {expected}\n  实际: {actual}\n  镜像: {image} ({path})"
+            );
+        }
     }
-    let actual = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    if actual != expected_sha {
-        bail!(
-            "devpi 镜像内 entrypoint 与 manifest 不一致 —— 镜像可能在修改 entrypoint 之前构建（offline 模式会静默失效）\n  \
-             期望: {expected_sha}\n  实际: {actual}\n  镜像: {image}"
-        );
+    if !checked_any {
+        warn!("manifest 未提供 devpi 脚本校验和，跳过版本自检");
     }
     Ok(())
 }
@@ -603,11 +1045,163 @@ async fn status() -> Result<()> {
         return Ok(());
     }
     reg.ensure_installed()?;
+    let env_map = read_env_map(&reg.env_path());
+    let mode = env_map
+        .get("REGISTRY_MODE")
+        .cloned()
+        .unwrap_or_else(|| "offline".to_string());
+    let verd = env_map
+        .get("VERDACCIO_PORT")
+        .cloned()
+        .unwrap_or_else(|| "4873".to_string());
+    let pypi = env_map
+        .get("DEVPI_PORT")
+        .cloned()
+        .unwrap_or_else(|| "3141".to_string());
     let services = reg.status().await?;
-    println!("包私服状态 (project={}):", consts::PROJECT_NAME);
+    println!(
+        "包私服状态 (project={}, mode={}):",
+        consts::PROJECT_NAME,
+        mode
+    );
+    println!("  npm/pnpm : http://127.0.0.1:{verd}");
+    println!("  pip/uv   : http://127.0.0.1:{pypi}/root/pypi/+simple/");
     for s in &services {
         println!("  {:<10} {:?}  {}", s.name, s.status, s.image);
     }
+    match bundle::check_data_integrity(&reg.data_dir()) {
+        Ok(counts) => println!(
+            "缓存数据: npm 包 {} / devpi 文件 {}（wheel {}）",
+            counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+        ),
+        Err(_) => println!("缓存数据: 尚未导入或未初始化"),
+    }
+    if let Ok(entries) = fs::read_dir(reg.root()) {
+        let backups = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(consts::BACKUP_PREFIX)
+            })
+            .count();
+        if backups > 0 {
+            println!("数据备份: {backups} 份（{}）", reg.root().display());
+        }
+    }
+    if let Ok(content) = fs::read_to_string(reg.root().join("manifest.json"))
+        && let Ok(m) = serde_json::from_str::<bundle::BundleManifest>(&content)
+    {
+        println!(
+            "已安装版本: {} ({}, schema v{})",
+            m.bundle_version, m.arch, m.schema_version
+        );
+    }
+    if let Some(pw) = env_map.get("DEVPI_ROOT_PASSWORD")
+        && pw.contains("change-me")
+    {
+        println!("⚠️ DEVPI_ROOT_PASSWORD 仍为占位符，请修改 .env.offline 后 stop → start");
+    }
+    Ok(())
+}
+
+async fn doctor() -> Result<()> {
+    println!("包私服环境诊断:");
+    let mut critical = 0usize;
+    let docker_ok = Command::new("docker")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if docker_ok {
+        println!("  ✓ docker 可用");
+    } else {
+        println!("  ✗ docker 不可用（未安装或当前用户无权限）");
+        critical += 1;
+    }
+    let compose_ok = Command::new("docker")
+        .args(["compose", "version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if compose_ok {
+        println!("  ✓ docker compose V2 可用");
+    } else {
+        println!("  ✗ docker compose V2 不可用");
+        critical += 1;
+    }
+
+    let reg = PkgRegistry::new()?;
+    if reg.env_path().is_file() {
+        println!("  ✓ 配置文件: {}", reg.env_path().display());
+        let map = read_env_map(&reg.env_path());
+        let mode = map
+            .get("REGISTRY_MODE")
+            .cloned()
+            .unwrap_or_else(|| "offline".to_string());
+        let verd: u16 = map
+            .get("VERDACCIO_PORT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4873);
+        let pypi: u16 = map
+            .get("DEVPI_PORT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3141);
+        println!("    · 模式={mode}, npm={verd}, PyPI={pypi}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(reg.env_path()) {
+                let perm = meta.permissions().mode() & 0o777;
+                if perm & 0o077 != 0 {
+                    println!(
+                        "    ⚠️ {} 权限为 {:o}，建议 chmod 600（含密码）",
+                        reg.env_path().display(),
+                        perm
+                    );
+                }
+            }
+        }
+        if map
+            .get("DEVPI_ROOT_PASSWORD")
+            .map(|p| p.contains("change-me"))
+            .unwrap_or(false)
+        {
+            println!("    ⚠️ DEVPI_ROOT_PASSWORD 仍为占位符，请修改并 stop → start");
+        }
+        for (label, port) in [("npm", verd), ("PyPI", pypi)] {
+            match TcpListener::bind(("0.0.0.0", port)) {
+                Ok(_) => println!("    ✓ {label} 端口 {port} 空闲（服务未运行）"),
+                Err(_) => println!("    ⚠️ {label} 端口 {port} 被占用（若私服已运行则正常）"),
+            }
+        }
+    } else {
+        println!("  ⚠️ 尚未安装私服（缺少 {}）", reg.env_path().display());
+    }
+
+    if reg.data_dir().exists() {
+        match bundle::check_data_integrity(&reg.data_dir()) {
+            Ok(c) => println!(
+                "  ✓ 数据完整性: npm 包 {} / devpi 文件 {}（wheel {}）",
+                c.npm_packages, c.devpi_files, c.devpi_wheels
+            ),
+            Err(e) => println!("  ⚠️ 数据未导入或未初始化: {e:#}"),
+        }
+    }
+    if reg.compose_path().is_file() && reg.env_path().is_file() && docker_ok {
+        match reg.status().await {
+            Ok(services) => {
+                for s in &services {
+                    println!("  · 容器 {:<10} {:?}  {}", s.name, s.status, s.image);
+                }
+            }
+            Err(e) => println!("  ⚠️ 查询容器状态失败: {e:#}"),
+        }
+    }
+    if critical > 0 {
+        bail!("诊断发现 {critical} 项关键问题，请先修复");
+    }
+    println!("诊断完成（⚠️ 项请按提示人工确认）");
     Ok(())
 }
 
@@ -688,6 +1282,62 @@ async fn uninstall(purge_data: bool) -> Result<()> {
             println!("已删除数据目录 {}", data.display());
         }
     }
-    println!("包私服容器已停止并移除（数据目录未删除；如需删除请加 --purge-data）");
+    if purge_data {
+        println!("包私服容器已停止并移除，数据目录已删除");
+    } else {
+        println!("包私服容器已停止并移除（数据目录未删除；如需删除请加 --purge-data）");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_mode_sets_single_var_and_drops_legacy_config() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-mode-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let env_path = tmp.join(".env.offline");
+        fs::write(
+            &env_path,
+            "VERDACCIO_PORT=4873\nREGISTRY_MODE=offline\nVERDACCIO_CONFIG=config-offline.yaml\nDEVPI_PORT=3141\n",
+        )
+        .unwrap();
+        apply_mode(&env_path, "online").unwrap();
+        let out = fs::read_to_string(&env_path).unwrap();
+        assert!(out.contains("REGISTRY_MODE=online\n"));
+        assert!(!out.contains("VERDACCIO_CONFIG"));
+        assert!(out.contains("DEVPI_PORT=3141"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn env_from_example_randomizes_password_and_restricts_mode() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-env-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let example = tmp.join(".env.offline.example");
+        fs::write(
+            &example,
+            "REGISTRY_MODE=offline\nDEVPI_ROOT_PASSWORD=change-me-before-delivery\n",
+        )
+        .unwrap();
+        let env_path = tmp.join(".env.offline");
+        write_env_from_example(&example, &env_path).unwrap();
+        let out = fs::read_to_string(&env_path).unwrap();
+        assert!(!out.contains("change-me-before-delivery"));
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("DEVPI_ROOT_PASSWORD="))
+            .unwrap();
+        let pw = &line["DEVPI_ROOT_PASSWORD=".len()..];
+        assert_eq!(pw.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

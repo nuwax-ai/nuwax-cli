@@ -72,6 +72,9 @@ pub struct BundleManifest {
     /// devpi 镜像内 `/usr/local/bin/entrypoint.sh` 的 sha256；非空时安装时强制自检
     #[serde(default)]
     pub devpi_entrypoint_sha256: String,
+    /// devpi 镜像内 `/usr/local/bin/devpi-root-reset.py` 的 sha256；非空时安装时强制自检
+    #[serde(default)]
+    pub devpi_root_reset_sha256: String,
     #[serde(default)]
     pub packages: BundlePackages,
 }
@@ -425,20 +428,31 @@ pub fn merge_private_packages(
     Ok(restored)
 }
 
-/// 把 bundle 的 `src/` 树写入安装根目录（跳过 `data/`；已存在的 `.env.offline` 不覆盖）。
+/// 把 bundle 的 `src/` 树写入安装根目录（跳过 `data/`）。
+/// 保留客户已修改的文件：`.env.offline`（端口/密码）与 `config/verdaccio/htpasswd`（发布账号）。
 pub fn copy_src_tree(src: &Path, root: &Path) -> Result<Vec<String>> {
     if !src.is_dir() {
         bail!("bundle 缺少 src/ 目录");
     }
     let mut written = Vec::new();
-    copy_src_entries(src, root, &mut written)?;
+    copy_src_entries(src, root, &mut written, "")?;
     Ok(written)
 }
 
-fn copy_src_entries(src: &Path, dst: &Path, written: &mut Vec<String>) -> Result<()> {
+fn copy_src_entries(
+    src: &Path,
+    dst: &Path,
+    written: &mut Vec<String>,
+    rel_prefix: &str,
+) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let ty = entry.file_type()?;
@@ -448,10 +462,10 @@ fn copy_src_entries(src: &Path, dst: &Path, written: &mut Vec<String>) -> Result
                 continue;
             }
             fs::create_dir_all(&to)?;
-            copy_src_entries(&from, &to, written)?;
+            copy_src_entries(&from, &to, written, &rel)?;
         } else if ty.is_file() {
-            // 保留客户已改过的离线配置（端口/密码）
-            if name == ".env.offline" && to.exists() {
+            // 保留客户已改过的离线配置（端口/密码）与私有包发布账号
+            if (rel == ".env.offline" || rel == "config/verdaccio/htpasswd") && to.exists() {
                 warn!("保留已有配置（不覆盖）: {}", to.display());
                 continue;
             }
@@ -498,6 +512,7 @@ pub fn export_data_package(
         data_rev: data_rev.to_string(),
         images: Vec::new(),
         devpi_entrypoint_sha256: String::new(),
+        devpi_root_reset_sha256: String::new(),
         packages: BundlePackages {
             npm: counts.npm_packages as u32,
             pypi: counts.devpi_files as u32,
@@ -813,5 +828,44 @@ mod tests {
         extract_bundle(&pkg, &dest).unwrap();
         let counts = check_data_integrity(&dest.join("data")).unwrap();
         assert_eq!(counts.npm_packages, 1);
+    }
+
+    #[test]
+    fn copy_src_tree_preserves_env_and_htpasswd() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-copy-src-{}", uuid::Uuid::new_v4()));
+        let src = tmp.join("src");
+        let root = tmp.join("root");
+        fs::create_dir_all(src.join("config/verdaccio")).unwrap();
+        fs::write(src.join(".env.offline.example"), b"NEW_EXAMPLE").unwrap();
+        fs::write(src.join("docker-compose.offline.yml"), b"NEW_COMPOSE").unwrap();
+        fs::write(src.join("config/verdaccio/htpasswd"), b"new:hash").unwrap();
+        fs::write(src.join("config/verdaccio/config-offline.yaml"), b"NEW_CFG").unwrap();
+
+        fs::create_dir_all(root.join("config/verdaccio")).unwrap();
+        fs::write(root.join(".env.offline"), b"OLD_ENV").unwrap();
+        fs::write(root.join("config/verdaccio/htpasswd"), b"old:hash").unwrap();
+        fs::write(
+            root.join("config/verdaccio/config-offline.yaml"),
+            b"OLD_CFG",
+        )
+        .unwrap();
+
+        copy_src_tree(&src, &root).unwrap();
+        // 客户配置保留
+        assert_eq!(fs::read(root.join(".env.offline")).unwrap(), b"OLD_ENV");
+        assert_eq!(
+            fs::read(root.join("config/verdaccio/htpasswd")).unwrap(),
+            b"old:hash"
+        );
+        // 其余文件更新
+        assert_eq!(
+            fs::read(root.join("docker-compose.offline.yml")).unwrap(),
+            b"NEW_COMPOSE"
+        );
+        assert_eq!(
+            fs::read(root.join("config/verdaccio/config-offline.yaml")).unwrap(),
+            b"NEW_CFG"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
