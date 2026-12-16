@@ -46,6 +46,8 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             tls_cert,
             tls_key,
             tls_mode,
+            acme_dns_provider,
+            acme_dns_service_url,
             http_port,
             https_port,
         } => {
@@ -56,6 +58,8 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
                 tls_cert,
                 tls_key,
                 tls_mode,
+                acme_dns_provider,
+                acme_dns_service_url,
                 http_port,
                 https_port,
             };
@@ -205,6 +209,8 @@ struct IngressOptions {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tls_mode: Option<String>,
+    acme_dns_provider: Option<String>,
+    acme_dns_service_url: Option<String>,
     http_port: Option<u16>,
     https_port: Option<u16>,
 }
@@ -221,6 +227,10 @@ struct IngressPlan {
     image_tag: Option<String>,
     tls_src: Option<(PathBuf, PathBuf)>,
     auto_generate_tls: bool,
+    pingap_tls_mode: String,
+    config_keep: bool,
+    acme_dns_provider: Option<String>,
+    acme_dns_service_url: Option<String>,
 }
 
 /// 合法主机名（字母数字、点、连字符；不允许空白/斜杠/冒号）
@@ -535,33 +545,96 @@ fn resolve_install_ingress(
         bail!("--tls-cert 与 --tls-key 必须同时提供");
     }
     let has_cert_args = opts.tls_cert.is_some() && opts.tls_key.is_some();
-    if opts
+    let requested_mode = opts
         .tls_mode
-        .as_deref()
-        .is_some_and(|m| m != "manual" && m != "auto")
-    {
-        bail!("--tls-mode 只能是 manual 或 auto");
+        .clone()
+        .or_else(|| {
+            existing
+                .get("PINGAP_TLS_MODE")
+                .filter(|s| !s.is_empty())
+                .cloned()
+        })
+        .unwrap_or_else(|| {
+            if has_cert_args {
+                "manual".to_string()
+            } else {
+                "auto".to_string()
+            }
+        });
+    if !matches!(
+        requested_mode.as_str(),
+        "manual" | "auto" | "static" | "acme-http" | "acme-dns"
+    ) {
+        bail!("--tls-mode 只能是 manual / auto / acme-http / acme-dns");
     }
-    if has_cert_args && opts.tls_mode.as_deref() == Some("auto") {
+    let acme_http = requested_mode == "acme-http";
+    let acme_dns = requested_mode == "acme-dns";
+    let is_acme = acme_http || acme_dns;
+    if is_acme && has_cert_args {
+        bail!("ACME 模式不能与 --tls-cert/--tls-key 同时使用");
+    }
+    if !is_acme && has_cert_args && requested_mode == "auto" {
         bail!("--tls-mode auto 不能与 --tls-cert/--tls-key 同时使用");
     }
-    let tls_mode = match opts.tls_mode.as_deref() {
-        Some(m) => m,
-        None if has_cert_args => "manual",
-        None => "auto",
-    };
     let existing_cert = reg.root().join("certs").join("tls.crt");
     let existing_key = reg.root().join("certs").join("tls.key");
     let mut tls_src = None;
     let mut auto_generate_tls = false;
-    if has_cert_args {
+    let mut acme_dns_provider = None;
+    let mut acme_dns_service_url = None;
+    if is_acme {
+        if acme_dns {
+            let provider = opts
+                .acme_dns_provider
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    existing
+                        .get("PINGAP_ACME_DNS_PROVIDER")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                })
+                .context(
+                    "--tls-mode acme-dns 需要 --acme-dns-provider（ali/cf/huawei/tencent/webhook）",
+                )?;
+            let provider = provider.trim().to_string();
+            if !matches!(
+                provider.as_str(),
+                "ali" | "cf" | "huawei" | "tencent" | "webhook"
+            ) {
+                bail!(
+                    "--acme-dns-provider 不支持: {provider}（可选 ali/cf/huawei/tencent/webhook）"
+                );
+            }
+            let service_url = opts
+                .acme_dns_service_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    existing
+                        .get("PINGAP_ACME_DNS_SERVICE_URL")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                })
+                .context("--tls-mode acme-dns 需要 --acme-dns-service-url（含 DNS API 凭据）")?;
+            let service_url = service_url.trim().to_string();
+            if service_url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                bail!("--acme-dns-service-url 不能包含空白/换行");
+            }
+            acme_dns_provider = Some(provider);
+            acme_dns_service_url = Some(service_url);
+        }
+    } else if has_cert_args {
         let (c, k) = (
             opts.tls_cert.as_ref().expect("checked"),
             opts.tls_key.as_ref().expect("checked"),
         );
         validate_tls_pair(c, k)?;
         tls_src = Some((c.clone(), k.clone()));
-    } else if tls_mode == "manual" {
+    } else if requested_mode == "manual" {
         validate_tls_pair(&existing_cert, &existing_key).with_context(|| {
             "--tls-mode manual 需要证书：请提供 --tls-cert/--tls-key 或预置 certs/tls.crt|tls.key"
         })?;
@@ -579,6 +652,16 @@ fn resolve_install_ingress(
             }
         }
     }
+    let pingap_tls_mode = if acme_http {
+        "acme-http".to_string()
+    } else if acme_dns {
+        "acme-dns".to_string()
+    } else if requested_mode == "manual" || requested_mode == "static" {
+        "static".to_string()
+    } else {
+        "auto".to_string()
+    };
+    let config_keep = is_acme;
     let hosts_changed = opts.npm_host.is_some() || opts.pypi_host.is_some();
     let cert_domains = if hosts_changed {
         format!("{npm_host},{pypi_host}")
@@ -617,6 +700,10 @@ fn resolve_install_ingress(
         image_tag,
         tls_src,
         auto_generate_tls,
+        pingap_tls_mode,
+        config_keep,
+        acme_dns_provider,
+        acme_dns_service_url,
     })
 }
 
@@ -1173,6 +1260,30 @@ async fn install_staged(
         if let Some(p) = ingress_plan.https_port {
             ingress_updates.push(("PINGAP_HTTPS_PORT".to_string(), p.to_string()));
         }
+        ingress_updates.push((
+            "PINGAP_TLS_MODE".to_string(),
+            ingress_plan.pingap_tls_mode.clone(),
+        ));
+        ingress_updates.push((
+            "PINGAP_CONFIG_KEEP".to_string(),
+            if ingress_plan.config_keep { "1" } else { "0" }.to_string(),
+        ));
+        if ingress_plan.config_keep {
+            // ACME 模式使用公共 CA 签发的证书，不注入内部自签 CA；清空旧 DNS 凭据后按需写入
+            ingress_updates.push(("PINGAP_CA_CERT".to_string(), String::new()));
+            ingress_updates.push((
+                "PINGAP_ACME_DNS_PROVIDER".to_string(),
+                ingress_plan.acme_dns_provider.clone().unwrap_or_default(),
+            ));
+            ingress_updates.push((
+                "PINGAP_ACME_DNS_SERVICE_URL".to_string(),
+                ingress_plan.acme_dns_service_url.clone().unwrap_or_default(),
+            ));
+        } else {
+            // 非 ACME 模式不使用 DNS API 凭据，避免切换模式后残留
+            ingress_updates.push(("PINGAP_ACME_DNS_PROVIDER".to_string(), String::new()));
+            ingress_updates.push(("PINGAP_ACME_DNS_SERVICE_URL".to_string(), String::new()));
+        }
     }
     if let Some(tag) = &ingress_plan.image_tag {
         ingress_updates.push(("PINGAP_IMAGE_TAG".to_string(), tag.clone()));
@@ -1212,6 +1323,13 @@ async fn install_staged(
         return Err(e);
     }
     if ingress_plan.mode == "pingap"
+        && let Err(e) = fs::create_dir_all(reg.data_dir().join("pingap"))
+    {
+        rollback(&data_dir, &backup);
+        return Err(e).context("创建 pingap 状态目录失败");
+    }
+    if ingress_plan.mode == "pingap"
+        && !ingress_plan.config_keep
         && reg.root().join("certs").join("ca.crt").is_file()
         && let Err(e) = set_env_values(
             &reg.env_path(),
@@ -1307,11 +1425,19 @@ async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Resul
         manifest_pingap_image(&manifest).context(
             "当前已启用 REGISTRY_INGRESS=pingap，但新软件包不含 Pingap 入口镜像；请使用新版软件包",
         )?;
-        validate_tls_pair(
-            &reg.root().join("certs").join("tls.crt"),
-            &reg.root().join("certs").join("tls.key"),
-        )
-        .context("已启用 HTTPS 入口，但证书文件缺失/无效；请先在 certs/ 放置 tls.crt/tls.key")?;
+        let tls_mode = existing_env
+            .get("PINGAP_TLS_MODE")
+            .map(String::as_str)
+            .unwrap_or("static");
+        if !tls_mode.starts_with("acme") {
+            validate_tls_pair(
+                &reg.root().join("certs").join("tls.crt"),
+                &reg.root().join("certs").join("tls.key"),
+            )
+            .context(
+                "已启用 HTTPS 入口，但证书文件缺失/无效；请先在 certs/ 放置 tls.crt/tls.key",
+            )?;
+        }
     }
     cleanup_stale_staging(reg.root());
 
@@ -1685,7 +1811,11 @@ async fn status() -> Result<()> {
         } else {
             format!(":{https_port}")
         };
-        println!("  HTTPS 入口: Pingap 已启用");
+        let tls_mode = env_map
+            .get("PINGAP_TLS_MODE")
+            .cloned()
+            .unwrap_or_else(|| "static".to_string());
+        println!("  HTTPS 入口: Pingap 已启用 (tls_mode={tls_mode})");
         println!("    npm/pnpm : https://{npm_host}{suffix}");
         println!("    pip/uv   : https://{pypi_host}{suffix}/root/pypi/+simple/");
     } else {
@@ -1826,13 +1956,21 @@ async fn doctor() -> Result<()> {
                 );
                 critical += 1;
             }
-            let cert = reg.root().join("certs").join("tls.crt");
-            let key = reg.root().join("certs").join("tls.key");
-            match validate_tls_pair(&cert, &key) {
-                Ok(()) => println!("    ✓ HTTPS 入口证书可读且与私钥匹配"),
-                Err(e) => {
-                    println!("    ✗ HTTPS 入口证书无效: {e:#}");
-                    critical += 1;
+            let tls_mode = map
+                .get("PINGAP_TLS_MODE")
+                .cloned()
+                .unwrap_or_else(|| "static".to_string());
+            if tls_mode.starts_with("acme") {
+                println!("    ✓ HTTPS 入口证书: ACME 模式（{tls_mode}）由 Pingap 自动申请/续期");
+            } else {
+                let cert = reg.root().join("certs").join("tls.crt");
+                let key = reg.root().join("certs").join("tls.key");
+                match validate_tls_pair(&cert, &key) {
+                    Ok(()) => println!("    ✓ HTTPS 入口证书可读且与私钥匹配"),
+                    Err(e) => {
+                        println!("    ✗ HTTPS 入口证书无效: {e:#}");
+                        critical += 1;
+                    }
                 }
             }
             for (label, port) in [("HTTP", http_port), ("HTTPS", https_port)] {
@@ -2142,6 +2280,79 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("--tls-mode manual"), "unexpected: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ingress_acme_modes() {
+        let root = std::env::temp_dir().join(format!("pkgreg-acme-plan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let reg = PkgRegistry::at(root.clone()).unwrap();
+        let manifest = bundle::BundleManifest {
+            schema_version: 1,
+            kind: "registry".to_string(),
+            bundle_version: "0.1.0".to_string(),
+            arch: "amd64".to_string(),
+            created_at: String::new(),
+            data_rev: String::new(),
+            images: vec![bundle::BundleImage {
+                image: "packages-registry/pingap:0.17.0-registry-r3".to_string(),
+                tar: "images/pingap.tar".to_string(),
+                sha256: String::new(),
+            }],
+            devpi_entrypoint_sha256: String::new(),
+            devpi_root_reset_sha256: String::new(),
+            packages: Default::default(),
+        };
+        let base = IngressOptions {
+            mode: Some("pingap".to_string()),
+            npm_host: Some("npm.example.com".to_string()),
+            pypi_host: Some("pypi.example.com".to_string()),
+            ..Default::default()
+        };
+        let http = IngressOptions {
+            tls_mode: Some("acme-http".to_string()),
+            ..base.clone()
+        };
+        let plan = resolve_install_ingress(&reg, &manifest, &http, &HashMap::new()).unwrap();
+        assert_eq!(plan.pingap_tls_mode, "acme-http");
+        assert!(plan.config_keep);
+        assert!(!plan.auto_generate_tls);
+        assert!(plan.tls_src.is_none());
+
+        let dns_missing = IngressOptions {
+            tls_mode: Some("acme-dns".to_string()),
+            ..base.clone()
+        };
+        let err = resolve_install_ingress(&reg, &manifest, &dns_missing, &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("acme-dns-provider"), "unexpected: {err}");
+
+        let dns = IngressOptions {
+            tls_mode: Some("acme-dns".to_string()),
+            acme_dns_provider: Some("cf".to_string()),
+            acme_dns_service_url: Some("https://api.cloudflare.com?token=TEST".to_string()),
+            ..base.clone()
+        };
+        let plan = resolve_install_ingress(&reg, &manifest, &dns, &HashMap::new()).unwrap();
+        assert_eq!(plan.pingap_tls_mode, "acme-dns");
+        assert!(plan.config_keep);
+        assert_eq!(plan.acme_dns_provider.as_deref(), Some("cf"));
+        assert!(plan.acme_dns_service_url.is_some());
+
+        let bad_provider = IngressOptions {
+            acme_dns_provider: Some("unknown".to_string()),
+            ..dns.clone()
+        };
+        assert!(resolve_install_ingress(&reg, &manifest, &bad_provider, &HashMap::new()).is_err());
+
+        let conflict = IngressOptions {
+            tls_cert: Some(PathBuf::from("/tmp/x.crt")),
+            tls_key: Some(PathBuf::from("/tmp/x.key")),
+            ..http
+        };
+        assert!(resolve_install_ingress(&reg, &manifest, &conflict, &HashMap::new()).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

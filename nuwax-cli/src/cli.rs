@@ -262,9 +262,15 @@ pub enum PkgRegistryCommand {
         /// TLS private key file (PEM) for ingress=pingap
         #[arg(long)]
         tls_key: Option<PathBuf>,
-        /// TLS certificate mode when ingress=pingap: manual (use --tls-cert/--tls-key or pre-placed certs) or auto (auto-generate self-signed CA + cert when missing)
-        #[arg(long, value_parser = ["manual", "auto"])]
+        /// TLS certificate mode when ingress=pingap: manual | auto (self-signed CA auto generation) | acme-http (Let's Encrypt HTTP-01) | acme-dns (Let's Encrypt DNS-01)
+        #[arg(long, value_parser = ["manual", "auto", "acme-http", "acme-dns"])]
         tls_mode: Option<String>,
+        /// ACME DNS-01 provider: ali | cf | huawei | tencent | webhook (required for --tls-mode acme-dns)
+        #[arg(long)]
+        acme_dns_provider: Option<String>,
+        /// ACME DNS-01 service URL containing provider credentials (required for --tls-mode acme-dns)
+        #[arg(long)]
+        acme_dns_service_url: Option<String>,
         /// Host HTTP port mapped to Pingap 80 (default 80; 0 not supported here, use env)
         #[arg(long)]
         http_port: Option<u16>,
