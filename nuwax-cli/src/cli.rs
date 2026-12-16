@@ -247,6 +247,30 @@ pub enum PkgRegistryCommand {
         /// Allow bundle architecture to differ from host architecture (debug only)
         #[arg(long)]
         allow_arch_mismatch: bool,
+        /// Optional HTTPS ingress: none (default) or pingap
+        #[arg(long, value_parser = ["none", "pingap"])]
+        ingress: Option<String>,
+        /// Public npm hostname when ingress=pingap (e.g. npm.pkg.example.internal)
+        #[arg(long)]
+        npm_host: Option<String>,
+        /// Public PyPI hostname when ingress=pingap (e.g. pypi.pkg.example.internal)
+        #[arg(long)]
+        pypi_host: Option<String>,
+        /// TLS certificate file (PEM chain) for ingress=pingap
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// TLS private key file (PEM) for ingress=pingap
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// TLS certificate mode when ingress=pingap: manual (use --tls-cert/--tls-key or pre-placed certs) or auto (auto-generate self-signed CA + cert when missing)
+        #[arg(long, value_parser = ["manual", "auto"])]
+        tls_mode: Option<String>,
+        /// Host HTTP port mapped to Pingap 80 (default 80; 0 not supported here, use env)
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// Host HTTPS port mapped to Pingap 443 (default 443)
+        #[arg(long)]
+        https_port: Option<u16>,
     },
     /// Update registry software package (reload images + rewrite compose source; data preserved)
     Update {
@@ -320,6 +344,15 @@ pub enum PkgRegistryCommand {
         /// Host/IP used by platform containers to reach the registry (default auto-detect / existing)
         #[arg(long)]
         host: Option<String>,
+        /// Full npm registry URL (e.g. https://npm.pkg.example.internal); takes precedence over --host
+        #[arg(long)]
+        npm_url: Option<String>,
+        /// Full PyPI simple index URL (e.g. https://pypi.pkg.example.internal/root/pypi/+simple/)
+        #[arg(long)]
+        pypi_url: Option<String>,
+        /// CA bundle path inside platform/sandbox containers (e.g. /etc/ssl/certs/nuwax-corp-ca.pem)
+        #[arg(long)]
+        ca_cert_path: Option<String>,
     },
 }
 

@@ -216,6 +216,46 @@ impl DockerManager {
         Ok(())
     }
 
+    /// 停止服务并清理指定 profiles 下的容器（`docker compose --profile X down`）
+    pub async fn stop_services_with_profiles(&self, profiles: &[&str]) -> Result<()> {
+        let mut args: Vec<&str> = Vec::new();
+        for profile in profiles {
+            args.push("--profile");
+            args.push(profile);
+        }
+        args.push("down");
+        let output = self.run_compose_command(&args).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let exit_code = output.status.code().unwrap_or(-1);
+            return Err(anyhow::anyhow!(
+                "Failed to stop services with profiles {profiles:?} (exit code: {exit_code}):\nstderr: {stderr}\nstdout: {stdout}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 重启所有服务（含指定 profiles 下已运行的容器）
+    pub async fn restart_services_with_profiles(&self, profiles: &[&str]) -> Result<()> {
+        let mut args: Vec<&str> = Vec::new();
+        for profile in profiles {
+            args.push("--profile");
+            args.push(profile);
+        }
+        args.push("restart");
+        let output = self.run_compose_command(&args).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let exit_code = output.status.code().unwrap_or(-1);
+            return Err(anyhow::anyhow!(
+                "Failed to restart services with profiles {profiles:?} (exit code: {exit_code}):\nstderr: {stderr}\nstdout: {stdout}"
+            ));
+        }
+        Ok(())
+    }
+
     /// 重启所有服务
     pub async fn restart_services(&self) -> Result<()> {
         // 跳过环境先决条件检查，避免 Docker 命令导致的高磁盘 IO

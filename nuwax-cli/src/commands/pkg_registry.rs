@@ -40,7 +40,25 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             password,
             force,
             allow_arch_mismatch,
+            ingress,
+            npm_host,
+            pypi_host,
+            tls_cert,
+            tls_key,
+            tls_mode,
+            http_port,
+            https_port,
         } => {
+            let ingress_opts = IngressOptions {
+                mode: ingress,
+                npm_host,
+                pypi_host,
+                tls_cert,
+                tls_key,
+                tls_mode,
+                http_port,
+                https_port,
+            };
             install(
                 &package,
                 data.as_deref(),
@@ -50,6 +68,7 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
                 password.as_deref(),
                 force,
                 allow_arch_mismatch,
+                &ingress_opts,
             )
             .await
         }
@@ -80,7 +99,19 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             status,
             platform_dir,
             host,
-        } => run_env(apply, remove, status, &platform_dir, host.as_deref()),
+            npm_url,
+            pypi_url,
+            ca_cert_path,
+        } => run_env(
+            apply,
+            remove,
+            status,
+            &platform_dir,
+            host.as_deref(),
+            npm_url.as_deref(),
+            pypi_url.as_deref(),
+            ca_cert_path.as_deref(),
+        ),
     }
 }
 
@@ -163,6 +194,464 @@ fn check_bundle_arch(manifest: &bundle::BundleManifest, allow_mismatch: bool) ->
              如确需跨架构调试请追加 --allow-arch-mismatch"
         );
     }
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone)]
+struct IngressOptions {
+    mode: Option<String>,
+    npm_host: Option<String>,
+    pypi_host: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_mode: Option<String>,
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct IngressPlan {
+    mode: String,
+    npm_host: Option<String>,
+    pypi_host: Option<String>,
+    cert_domains: Option<String>,
+    pypi_public_url: Option<String>,
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+    image_tag: Option<String>,
+    tls_src: Option<(PathBuf, PathBuf)>,
+    auto_generate_tls: bool,
+}
+
+/// 合法主机名（字母数字、点、连字符；不允许空白/斜杠/冒号）
+fn valid_public_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// 找 manifest 中 Pingap 入口镜像
+fn manifest_pingap_image(manifest: &bundle::BundleManifest) -> Option<&bundle::BundleImage> {
+    manifest.images.iter().find(|i| {
+        i.image
+            .rsplit('/')
+            .next()
+            .unwrap_or(&i.image)
+            .starts_with("pingap")
+    })
+}
+
+fn image_tag(image: &str) -> Option<String> {
+    let last = image.rsplit('/').next().unwrap_or(image);
+    last.split_once(':')
+        .map(|(_, tag)| tag.to_string())
+        .filter(|tag| !tag.is_empty() && !tag.contains('@'))
+}
+
+/// 校验证书/私钥文件存在且可配对（有 openssl 时做公钥一致性校验）
+fn validate_tls_pair(cert: &Path, key: &Path) -> Result<()> {
+    let cert_meta = fs::metadata(cert)
+        .with_context(|| format!("证书文件不存在或不可读: {}", cert.display()))?;
+    let key_meta =
+        fs::metadata(key).with_context(|| format!("私钥文件不存在或不可读: {}", key.display()))?;
+    if cert_meta.len() == 0 || key_meta.len() == 0 {
+        bail!("证书或私钥文件为空: {} / {}", cert.display(), key.display());
+    }
+    let openssl_ok = Command::new("openssl")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !openssl_ok {
+        return Ok(());
+    }
+    let cert_pub = Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(cert)
+        .args(["-noout", "-pubkey"])
+        .output()
+        .context("执行 openssl 校验证书失败")?;
+    if !cert_pub.status.success() {
+        bail!(
+            "证书无法解析: {}\n{}",
+            cert.display(),
+            String::from_utf8_lossy(&cert_pub.stderr)
+        );
+    }
+    let key_pub = Command::new("openssl")
+        .args(["pkey", "-in"])
+        .arg(key)
+        .arg("-pubout")
+        .output()
+        .context("执行 openssl 校验私钥失败")?;
+    if !key_pub.status.success() {
+        bail!(
+            "私钥无法解析: {}\n{}",
+            key.display(),
+            String::from_utf8_lossy(&key_pub.stderr)
+        );
+    }
+    if cert_pub.stdout.trim_ascii() != key_pub.stdout.trim_ascii() {
+        bail!("证书与私钥不匹配: {} / {}", cert.display(), key.display());
+    }
+    Ok(())
+}
+
+fn openssl_available() -> bool {
+    Command::new("openssl")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn run_openssl(args: &[&str], what: &str) -> Result<()> {
+    let output = Command::new("openssl")
+        .args(args)
+        .output()
+        .with_context(|| format!("执行 openssl（{what}）失败"))?;
+    if !output.status.success() {
+        bail!(
+            "openssl {what} 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// 自动生成内部根 CA 与覆盖 npm/pypi 域名的服务器证书（写入 <root>/certs/：
+/// ca.crt/ca.key、tls.crt/tls.key）。仅用于 --tls-mode auto。
+fn generate_self_signed_tls(root: &Path, npm_host: &str, pypi_host: &str) -> Result<()> {
+    if !openssl_available() {
+        bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
+    }
+    let dir = root.join("certs");
+    fs::create_dir_all(&dir).with_context(|| format!("创建证书目录失败: {}", dir.display()))?;
+    let tmp = root.join(format!(".tls-gen-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp)?;
+    let result: Result<()> = (|| {
+        let ca_cnf = tmp.join("ca.cnf");
+        fs::write(
+            &ca_cnf,
+            "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=Nuwax Package Registry Root CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
+        )?;
+        let req_cnf = tmp.join("req.cnf");
+        fs::write(
+            &req_cnf,
+            format!("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN={npm_host}\n"),
+        )?;
+        let ext_cnf = tmp.join("ext.cnf");
+        fs::write(
+            &ext_cnf,
+            format!(
+                "[v3_req]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{npm_host},DNS:{pypi_host}\n"
+            ),
+        )?;
+        let ca_crt = tmp.join("ca.crt");
+        let ca_key = tmp.join("ca.key");
+        let tls_crt = tmp.join("tls.crt");
+        let tls_key = tmp.join("tls.key");
+        let tls_csr = tmp.join("tls.csr");
+        run_openssl(
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:4096",
+                "-nodes",
+                "-days",
+                "3650",
+                "-config",
+                ca_cnf.to_str().unwrap_or_default(),
+                "-keyout",
+                ca_key.to_str().unwrap_or_default(),
+                "-out",
+                ca_crt.to_str().unwrap_or_default(),
+            ],
+            "生成根 CA",
+        )?;
+        run_openssl(
+            &[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-config",
+                req_cnf.to_str().unwrap_or_default(),
+                "-keyout",
+                tls_key.to_str().unwrap_or_default(),
+                "-out",
+                tls_csr.to_str().unwrap_or_default(),
+            ],
+            "生成服务器证书 CSR",
+        )?;
+        run_openssl(
+            &[
+                "x509",
+                "-req",
+                "-in",
+                tls_csr.to_str().unwrap_or_default(),
+                "-CA",
+                ca_crt.to_str().unwrap_or_default(),
+                "-CAkey",
+                ca_key.to_str().unwrap_or_default(),
+                "-CAcreateserial",
+                "-days",
+                "825",
+                "-out",
+                tls_crt.to_str().unwrap_or_default(),
+                "-extfile",
+                ext_cnf.to_str().unwrap_or_default(),
+                "-extensions",
+                "v3_req",
+            ],
+            "签发服务器证书",
+        )?;
+        run_openssl(
+            &[
+                "verify",
+                "-CAfile",
+                ca_crt.to_str().unwrap_or_default(),
+                tls_crt.to_str().unwrap_or_default(),
+            ],
+            "校验证书链",
+        )?;
+        validate_tls_pair(&tls_crt, &tls_key)?;
+        fs::copy(&ca_crt, dir.join("ca.crt"))?;
+        fs::copy(&ca_key, dir.join("ca.key"))?;
+        fs::copy(&tls_crt, dir.join("tls.crt"))?;
+        fs::copy(&tls_key, dir.join("tls.key"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (name, mode) in [
+                ("ca.crt", 0o644),
+                ("ca.key", 0o600),
+                ("tls.crt", 0o644),
+                ("tls.key", 0o600),
+            ] {
+                let _ = fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode));
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
+fn copy_cert_files(root: &Path, cert: &Path, key: &Path) -> Result<()> {
+    let dir = root.join("certs");
+    fs::create_dir_all(&dir).with_context(|| format!("创建证书目录失败: {}", dir.display()))?;
+    let dst_cert = dir.join("tls.crt");
+    let dst_key = dir.join("tls.key");
+    let same_file = |a: &Path, b: &Path| {
+        fs::canonicalize(a)
+            .ok()
+            .is_some_and(|a| fs::canonicalize(b).ok().is_some_and(|b| a == b))
+    };
+    if !same_file(cert, &dst_cert) {
+        fs::copy(cert, &dst_cert).with_context(|| {
+            format!("复制证书失败: {} -> {}", cert.display(), dst_cert.display())
+        })?;
+    }
+    if !same_file(key, &dst_key) {
+        fs::copy(key, &dst_key)
+            .with_context(|| format!("复制私钥失败: {} -> {}", key.display(), dst_key.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dst_cert, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&dst_key, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 解析并校验安装期 ingress 参数（纯预检，不产生副作用）
+fn resolve_install_ingress(
+    reg: &PkgRegistry,
+    manifest: &bundle::BundleManifest,
+    opts: &IngressOptions,
+    existing: &HashMap<String, String>,
+) -> Result<IngressPlan> {
+    let mode = opts
+        .mode
+        .clone()
+        .or_else(|| existing.get("REGISTRY_INGRESS").cloned())
+        .unwrap_or_else(|| "none".to_string());
+    if mode != "none" && mode != "pingap" {
+        bail!("无效 --ingress: {mode}（可选 none / pingap）");
+    }
+    if mode != "pingap" {
+        return Ok(IngressPlan {
+            mode,
+            ..Default::default()
+        });
+    }
+    let npm_host = opts
+        .npm_host
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            existing
+                .get("NPM_PUBLIC_HOST")
+                .filter(|s| !s.is_empty())
+                .cloned()
+        })
+        .context("--ingress pingap 需要 --npm-host（或已有 NPM_PUBLIC_HOST）")?;
+    let pypi_host = opts
+        .pypi_host
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            existing
+                .get("PYPI_PUBLIC_HOST")
+                .filter(|s| !s.is_empty())
+                .cloned()
+        })
+        .context("--ingress pingap 需要 --pypi-host（或已有 PYPI_PUBLIC_HOST）")?;
+    let npm_host = npm_host.trim().to_string();
+    let pypi_host = pypi_host.trim().to_string();
+    if !valid_public_host(&npm_host) {
+        bail!("--npm-host 非法: {npm_host}");
+    }
+    if !valid_public_host(&pypi_host) {
+        bail!("--pypi-host 非法: {pypi_host}");
+    }
+    if npm_host == pypi_host {
+        bail!("--npm-host 与 --pypi-host 不能相同");
+    }
+    let pingap_img = manifest_pingap_image(manifest).context(
+        "当前软件包不包含 Pingap 入口镜像；请使用新版 packages-registry 软件包（或重新打包）",
+    )?;
+    let image_tag = image_tag(&pingap_img.image);
+    if opts.tls_cert.is_some() != opts.tls_key.is_some() {
+        bail!("--tls-cert 与 --tls-key 必须同时提供");
+    }
+    let has_cert_args = opts.tls_cert.is_some() && opts.tls_key.is_some();
+    if opts
+        .tls_mode
+        .as_deref()
+        .is_some_and(|m| m != "manual" && m != "auto")
+    {
+        bail!("--tls-mode 只能是 manual 或 auto");
+    }
+    if has_cert_args && opts.tls_mode.as_deref() == Some("auto") {
+        bail!("--tls-mode auto 不能与 --tls-cert/--tls-key 同时使用");
+    }
+    let tls_mode = match opts.tls_mode.as_deref() {
+        Some(m) => m,
+        None if has_cert_args => "manual",
+        None => "auto",
+    };
+    let existing_cert = reg.root().join("certs").join("tls.crt");
+    let existing_key = reg.root().join("certs").join("tls.key");
+    let mut tls_src = None;
+    let mut auto_generate_tls = false;
+    if has_cert_args {
+        let (c, k) = (
+            opts.tls_cert.as_ref().expect("checked"),
+            opts.tls_key.as_ref().expect("checked"),
+        );
+        validate_tls_pair(c, k)?;
+        tls_src = Some((c.clone(), k.clone()));
+    } else if tls_mode == "manual" {
+        validate_tls_pair(&existing_cert, &existing_key).with_context(|| {
+            "--tls-mode manual 需要证书：请提供 --tls-cert/--tls-key 或预置 certs/tls.crt|tls.key"
+        })?;
+    } else {
+        match validate_tls_pair(&existing_cert, &existing_key) {
+            Ok(()) => {}
+            Err(e) => {
+                if existing_cert.exists() || existing_key.exists() {
+                    warn!("已有证书文件不可用，--tls-mode auto 将重新生成: {e:#}");
+                }
+                if !openssl_available() {
+                    bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
+                }
+                auto_generate_tls = true;
+            }
+        }
+    }
+    let hosts_changed = opts.npm_host.is_some() || opts.pypi_host.is_some();
+    let cert_domains = if hosts_changed {
+        format!("{npm_host},{pypi_host}")
+    } else {
+        existing
+            .get("PINGAP_CERT_DOMAINS")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("{npm_host},{pypi_host}"))
+    };
+    let http_port = match opts.http_port {
+        Some(p) => Some(p),
+        None => existing
+            .get("PINGAP_HTTP_PORT")
+            .and_then(|v| v.parse().ok()),
+    };
+    let https_port = match opts.https_port {
+        Some(p) => Some(p),
+        None => existing
+            .get("PINGAP_HTTPS_PORT")
+            .and_then(|v| v.parse().ok()),
+    };
+    if let Some(p) = https_port
+        && p == 0
+    {
+        bail!("--https-port 不能为 0");
+    }
+    Ok(IngressPlan {
+        mode,
+        npm_host: Some(npm_host),
+        pypi_host: Some(pypi_host.clone()),
+        cert_domains: Some(cert_domains),
+        pypi_public_url: Some(format!("https://{pypi_host}")),
+        http_port,
+        https_port,
+        image_tag,
+        tls_src,
+        auto_generate_tls,
+    })
+}
+
+/// 向旧 .env.offline 补齐新版本模板新增的配置键（不覆盖已有值；跳过密码占位符）
+fn ensure_env_defaults(env_path: &Path, example_path: &Path) -> Result<()> {
+    if !env_path.is_file() || !example_path.is_file() {
+        return Ok(());
+    }
+    let existing = read_env_map(env_path);
+    let example = fs::read_to_string(example_path)?;
+    let mut missing = String::new();
+    for line in example.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key == "DEVPI_ROOT_PASSWORD" || existing.contains_key(key) {
+            continue;
+        }
+        missing.push_str(trimmed);
+        missing.push('\n');
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut out = fs::read_to_string(env_path)?;
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&missing);
+    fs::write(env_path, out).with_context(|| format!("补齐配置失败: {}", env_path.display()))?;
     Ok(())
 }
 
@@ -454,6 +943,7 @@ async fn install(
     password: Option<&str>,
     force: bool,
     allow_arch_mismatch: bool,
+    ingress_opts: &IngressOptions,
 ) -> Result<()> {
     if let Some(m) = mode
         && m != "offline"
@@ -501,6 +991,14 @@ async fn install(
         ensure_writable(&data_dir)?;
     }
 
+    // 入口参数预检（纯读：不产生任何副作用）
+    let existing_env = if reg.env_path().is_file() {
+        read_env_map(&reg.env_path())
+    } else {
+        HashMap::new()
+    };
+    let ingress_plan = resolve_install_ingress(&reg, &manifest, ingress_opts, &existing_env)?;
+
     cleanup_stale_staging(&root);
 
     // 3. 暂存 + 执行
@@ -515,12 +1013,14 @@ async fn install(
         verdaccio_port,
         devpi_port,
         password,
+        &ingress_plan,
     )
     .await;
     let _ = fs::remove_dir_all(&staging);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn install_staged(
     reg: &PkgRegistry,
@@ -532,6 +1032,7 @@ async fn install_staged(
     verdaccio_port: Option<u16>,
     devpi_port: Option<u16>,
     password: Option<&str>,
+    ingress_plan: &IngressPlan,
 ) -> Result<()> {
     // 4. 解包软件包（tar 保留 mode）
     bundle::extract_bundle(package_path, staging)?;
@@ -648,6 +1149,79 @@ async fn install_staged(
         return Err(e);
     }
 
+    // 10.2 补齐新版本 .env 默认键 + 写入 HTTPS 入口配置/证书
+    let mut ingress_updates: Vec<(String, String)> = Vec::new();
+    if !ingress_plan.mode.is_empty() {
+        ingress_updates.push(("REGISTRY_INGRESS".to_string(), ingress_plan.mode.clone()));
+    }
+    if ingress_plan.mode == "pingap" {
+        if let Some(h) = &ingress_plan.npm_host {
+            ingress_updates.push(("NPM_PUBLIC_HOST".to_string(), h.clone()));
+        }
+        if let Some(h) = &ingress_plan.pypi_host {
+            ingress_updates.push(("PYPI_PUBLIC_HOST".to_string(), h.clone()));
+        }
+        if let Some(d) = &ingress_plan.cert_domains {
+            ingress_updates.push(("PINGAP_CERT_DOMAINS".to_string(), d.clone()));
+        }
+        if let Some(u) = &ingress_plan.pypi_public_url {
+            ingress_updates.push(("PYPI_PUBLIC_URL".to_string(), u.clone()));
+        }
+        if let Some(p) = ingress_plan.http_port {
+            ingress_updates.push(("PINGAP_HTTP_PORT".to_string(), p.to_string()));
+        }
+        if let Some(p) = ingress_plan.https_port {
+            ingress_updates.push(("PINGAP_HTTPS_PORT".to_string(), p.to_string()));
+        }
+    }
+    if let Some(tag) = &ingress_plan.image_tag {
+        ingress_updates.push(("PINGAP_IMAGE_TAG".to_string(), tag.clone()));
+    }
+    if let Err(e) = ensure_env_defaults(&reg.env_path(), &reg.root().join(".env.offline.example")) {
+        rollback(&data_dir, &backup);
+        return Err(e);
+    }
+    if !ingress_updates.is_empty()
+        && let Err(e) = set_env_values(&reg.env_path(), &ingress_updates)
+    {
+        rollback(&data_dir, &backup);
+        return Err(e);
+    }
+    if ingress_plan.auto_generate_tls {
+        let npm_host = ingress_plan
+            .npm_host
+            .as_deref()
+            .context("内部错误：auto TLS 缺少 npm_host")?;
+        let pypi_host = ingress_plan
+            .pypi_host
+            .as_deref()
+            .context("内部错误：auto TLS 缺少 pypi_host")?;
+        if let Err(e) = generate_self_signed_tls(reg.root(), npm_host, pypi_host) {
+            rollback(&data_dir, &backup);
+            return Err(e);
+        }
+        println!(
+            "已自动生成内部 CA 与服务器证书：{}（ca.key 保留在管理员侧，请将 ca.crt 分发给客户端/沙箱镜像）",
+            reg.root().join("certs").join("ca.crt").display()
+        );
+    }
+    if let Some((cert, key)) = &ingress_plan.tls_src
+        && let Err(e) = copy_cert_files(reg.root(), cert, key)
+    {
+        rollback(&data_dir, &backup);
+        return Err(e);
+    }
+    if ingress_plan.mode == "pingap"
+        && reg.root().join("certs").join("ca.crt").is_file()
+        && let Err(e) = set_env_values(
+            &reg.env_path(),
+            &[("PINGAP_CA_CERT".to_string(), "./certs/ca.crt".to_string())],
+        )
+    {
+        rollback(&data_dir, &backup);
+        return Err(e);
+    }
+
     // 10.5 首次安装：自动生成 Verdaccio 发布账号（随机密码，仅存 bcrypt 哈希）与 .credentials（0600）
     let mut credentials_lines: Vec<(String, String)> = Vec::new();
     if !htpasswd_existed {
@@ -728,6 +1302,17 @@ async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Resul
     let reg = PkgRegistry::new()?;
     reg.ensure_installed()?;
     ensure_writable(reg.root())?;
+    let existing_env = read_env_map(&reg.env_path());
+    if existing_env.get("REGISTRY_INGRESS").map(String::as_str) == Some("pingap") {
+        manifest_pingap_image(&manifest).context(
+            "当前已启用 REGISTRY_INGRESS=pingap，但新软件包不含 Pingap 入口镜像；请使用新版软件包",
+        )?;
+        validate_tls_pair(
+            &reg.root().join("certs").join("tls.crt"),
+            &reg.root().join("certs").join("tls.key"),
+        )
+        .context("已启用 HTTPS 入口，但证书文件缺失/无效；请先在 certs/ 放置 tls.crt/tls.key")?;
+    }
     cleanup_stale_staging(reg.root());
 
     let staging = make_staging(&reg)?;
@@ -774,6 +1359,12 @@ async fn update_package_staged(
         bundle::copy_src_tree(&src_dir, reg.root())?;
         if !reg.env_path().is_file() {
             bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
+        }
+        ensure_env_defaults(&reg.env_path(), &reg.root().join(".env.offline.example"))?;
+        if let Some(img) = manifest_pingap_image(manifest)
+            && let Some(tag) = image_tag(&img.image)
+        {
+            set_env_values(&reg.env_path(), &[("PINGAP_IMAGE_TAG".to_string(), tag)])?;
         }
         let staged_manifest = staging.join("manifest.json");
         if staged_manifest.is_file() {
@@ -1078,6 +1669,28 @@ async fn status() -> Result<()> {
     );
     println!("  npm/pnpm : http://127.0.0.1:{verd}");
     println!("  pip/uv   : http://127.0.0.1:{pypi}/root/pypi/+simple/");
+    let ingress = env_map
+        .get("REGISTRY_INGRESS")
+        .map(String::as_str)
+        .unwrap_or("none");
+    if ingress == "pingap" {
+        let npm_host = env_map.get("NPM_PUBLIC_HOST").cloned().unwrap_or_default();
+        let pypi_host = env_map.get("PYPI_PUBLIC_HOST").cloned().unwrap_or_default();
+        let https_port = env_map
+            .get("PINGAP_HTTPS_PORT")
+            .cloned()
+            .unwrap_or_else(|| "443".to_string());
+        let suffix = if https_port == "443" {
+            String::new()
+        } else {
+            format!(":{https_port}")
+        };
+        println!("  HTTPS 入口: Pingap 已启用");
+        println!("    npm/pnpm : https://{npm_host}{suffix}");
+        println!("    pip/uv   : https://{pypi_host}{suffix}/root/pypi/+simple/");
+    } else {
+        println!("  HTTPS 入口: 未启用（REGISTRY_INGRESS={ingress}）");
+    }
     for s in &services {
         println!("  {:<10} {:?}  {}", s.name, s.status, s.image);
     }
@@ -1185,6 +1798,87 @@ async fn doctor() -> Result<()> {
             match TcpListener::bind(("0.0.0.0", port)) {
                 Ok(_) => println!("    ✓ {label} 端口 {port} 空闲（服务未运行）"),
                 Err(_) => println!("    ⚠️ {label} 端口 {port} 被占用（若私服已运行则正常）"),
+            }
+        }
+        let ingress = map
+            .get("REGISTRY_INGRESS")
+            .map(String::as_str)
+            .unwrap_or("none");
+        if ingress == "pingap" {
+            let https_port: u16 = map
+                .get("PINGAP_HTTPS_PORT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(443);
+            let http_port: u16 = map
+                .get("PINGAP_HTTP_PORT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(80);
+            let npm_host = map.get("NPM_PUBLIC_HOST").cloned().unwrap_or_default();
+            let pypi_host = map.get("PYPI_PUBLIC_HOST").cloned().unwrap_or_default();
+            if valid_public_host(&npm_host)
+                && valid_public_host(&pypi_host)
+                && npm_host != pypi_host
+            {
+                println!("    ✓ HTTPS 入口域名: npm={npm_host} pypi={pypi_host}");
+            } else {
+                println!(
+                    "    ✗ HTTPS 入口域名无效/缺失（NPM_PUBLIC_HOST={npm_host:?} PYPI_PUBLIC_HOST={pypi_host:?}）"
+                );
+                critical += 1;
+            }
+            let cert = reg.root().join("certs").join("tls.crt");
+            let key = reg.root().join("certs").join("tls.key");
+            match validate_tls_pair(&cert, &key) {
+                Ok(()) => println!("    ✓ HTTPS 入口证书可读且与私钥匹配"),
+                Err(e) => {
+                    println!("    ✗ HTTPS 入口证书无效: {e:#}");
+                    critical += 1;
+                }
+            }
+            for (label, port) in [("HTTP", http_port), ("HTTPS", https_port)] {
+                if port == 0 {
+                    continue;
+                }
+                match TcpListener::bind(("0.0.0.0", port)) {
+                    Ok(_) => println!("    ✓ {label} 入口端口 {port} 空闲（服务未运行）"),
+                    Err(_) => {
+                        println!("    ⚠️ {label} 入口端口 {port} 被占用（若 pingap 已运行则正常）")
+                    }
+                }
+            }
+            if docker_ok
+                && Command::new("docker")
+                    .args([
+                        "inspect",
+                        "-f",
+                        "{{.State.Running}}",
+                        "packages-registry-pingap",
+                    ])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+                    .unwrap_or(false)
+            {
+                match Command::new("docker")
+                    .args([
+                        "exec",
+                        "packages-registry-pingap",
+                        "pingap",
+                        "-c",
+                        "/opt/pingap/conf/pingap.toml",
+                        "-t",
+                        "--strict",
+                    ])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {
+                        println!("    ✓ pingap 配置校验通过 (-t --strict)")
+                    }
+                    Ok(o) => println!(
+                        "    ✗ pingap 配置校验失败: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                    Err(e) => println!("    ⚠️ 无法执行 pingap 配置校验: {e}"),
+                }
             }
         }
     } else {
@@ -1352,5 +2046,179 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn auto_tls_generation_creates_ca_and_server_cert() {
+        if !openssl_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pkgreg-autotls-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        generate_self_signed_tls(&root, "npm.pkg.test", "pypi.pkg.test").unwrap();
+        let certs = root.join("certs");
+        for name in ["ca.crt", "ca.key", "tls.crt", "tls.key"] {
+            assert!(certs.join(name).is_file(), "missing {name}");
+        }
+        validate_tls_pair(&certs.join("tls.crt"), &certs.join("tls.key")).unwrap();
+        let verify = Command::new("openssl")
+            .args(["verify", "-CAfile"])
+            .arg(certs.join("ca.crt"))
+            .arg(certs.join("tls.crt"))
+            .output()
+            .unwrap();
+        assert!(
+            verify.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+        let san = Command::new("openssl")
+            .args(["x509", "-in"])
+            .arg(certs.join("tls.crt"))
+            .args(["-noout", "-ext", "subjectAltName"])
+            .output()
+            .unwrap();
+        let san = String::from_utf8_lossy(&san.stdout);
+        assert!(
+            san.contains("npm.pkg.test") && san.contains("pypi.pkg.test"),
+            "{san}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(certs.join("tls.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let ca_key_mode = fs::metadata(certs.join("ca.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+            assert_eq!(ca_key_mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ingress_auto_mode_marks_generation_when_no_cert() {
+        if !openssl_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pkgreg-auto-plan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let reg = PkgRegistry::at(root.clone()).unwrap();
+        let manifest = bundle::BundleManifest {
+            schema_version: 1,
+            kind: "registry".to_string(),
+            bundle_version: "0.1.0".to_string(),
+            arch: "amd64".to_string(),
+            created_at: String::new(),
+            data_rev: String::new(),
+            images: vec![bundle::BundleImage {
+                image: "packages-registry/pingap:0.17.0-registry-r1".to_string(),
+                tar: "images/pingap.tar".to_string(),
+                sha256: String::new(),
+            }],
+            devpi_entrypoint_sha256: String::new(),
+            devpi_root_reset_sha256: String::new(),
+            packages: Default::default(),
+        };
+        let opts = IngressOptions {
+            mode: Some("pingap".to_string()),
+            npm_host: Some("npm.pkg.test".to_string()),
+            pypi_host: Some("pypi.pkg.test".to_string()),
+            ..Default::default()
+        };
+        let plan = resolve_install_ingress(&reg, &manifest, &opts, &HashMap::new()).unwrap();
+        assert!(plan.auto_generate_tls);
+        assert_eq!(plan.image_tag.as_deref(), Some("0.17.0-registry-r1"));
+        let manual = IngressOptions {
+            tls_mode: Some("manual".to_string()),
+            ..opts
+        };
+        let err = resolve_install_ingress(&reg, &manifest, &manual, &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--tls-mode manual"), "unexpected: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn public_host_validation_rejects_bad_names() {
+        assert!(valid_public_host("npm.pkg.example.internal"));
+        assert!(valid_public_host("pkg.example"));
+        assert!(!valid_public_host(""));
+        assert!(!valid_public_host("bad host"));
+        assert!(!valid_public_host("https://npm.pkg.example"));
+        assert!(!valid_public_host("-bad.example"));
+    }
+
+    #[test]
+    fn manifest_pingap_image_and_tag_extraction() {
+        let manifest = bundle::BundleManifest {
+            schema_version: 1,
+            kind: "registry".to_string(),
+            bundle_version: "0.1.0".to_string(),
+            arch: "amd64".to_string(),
+            created_at: String::new(),
+            data_rev: String::new(),
+            images: vec![
+                bundle::BundleImage {
+                    image: "packages-registry/devpi:6.20.3-r2".to_string(),
+                    tar: "images/devpi.tar".to_string(),
+                    sha256: String::new(),
+                },
+                bundle::BundleImage {
+                    image: "packages-registry/pingap:0.17.0-registry-r1".to_string(),
+                    tar: "images/pingap.tar".to_string(),
+                    sha256: String::new(),
+                },
+            ],
+            devpi_entrypoint_sha256: String::new(),
+            devpi_root_reset_sha256: String::new(),
+            packages: Default::default(),
+        };
+        let img = manifest_pingap_image(&manifest).expect("pingap image");
+        assert_eq!(image_tag(&img.image).as_deref(), Some("0.17.0-registry-r1"));
+        assert_eq!(
+            image_tag("registry.example:5000/ns/pingap:1.2.3").as_deref(),
+            Some("1.2.3")
+        );
+    }
+
+    #[test]
+    fn resolve_ingress_requires_bundle_image_and_hosts() {
+        let root = std::env::temp_dir().join(format!("pkgreg-ingress-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let reg = PkgRegistry::at(root.clone()).unwrap();
+        let manifest = bundle::BundleManifest {
+            schema_version: 1,
+            kind: "registry".to_string(),
+            bundle_version: "0.1.0".to_string(),
+            arch: "amd64".to_string(),
+            created_at: String::new(),
+            data_rev: String::new(),
+            images: vec![bundle::BundleImage {
+                image: "packages-registry/devpi:6.20.3-r2".to_string(),
+                tar: "images/devpi.tar".to_string(),
+                sha256: String::new(),
+            }],
+            devpi_entrypoint_sha256: String::new(),
+            devpi_root_reset_sha256: String::new(),
+            packages: Default::default(),
+        };
+        let opts = IngressOptions {
+            mode: Some("pingap".to_string()),
+            npm_host: Some("npm.pkg.test".to_string()),
+            pypi_host: Some("pypi.pkg.test".to_string()),
+            ..Default::default()
+        };
+        let err = resolve_install_ingress(&reg, &manifest, &opts, &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Pingap"), "unexpected: {err}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

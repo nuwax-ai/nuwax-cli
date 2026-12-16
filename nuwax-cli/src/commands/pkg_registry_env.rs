@@ -206,6 +206,75 @@ fn patch_platform_compose(
     Ok(1)
 }
 
+fn valid_http_url(value: &str, label: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        bail!("{label} 必须是 http:// 或 https:// 开头的 URL 且不含空白: {value}");
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let hostport = rest.split('/').next().unwrap_or("");
+    if hostport.is_empty() {
+        bail!("{label} 缺少主机名: {value}");
+    }
+    Ok(())
+}
+
+/// 从 http(s) URL 中提取 host（不含端口/路径）
+fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let hostport = rest.split('/').next()?;
+    let host = hostport.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn build_env_lines_for(
+    npm_url: &str,
+    pypi_url: &str,
+    mode: &str,
+    ca_cert_path: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    // 与 K8s chart packagesRegistry.clientTimeouts 默认值保持一致
+    let (npm_retries, npm_timeout, pip_retries, pip_timeout, uv_timeout) = if mode == "online" {
+        ("1", "120000", "1", "60", "60")
+    } else {
+        ("0", "15000", "0", "15", "15")
+    };
+    let mut lines = vec![
+        ("npm_config_registry", npm_url.to_string()),
+        ("npm_config_fetch_retries", npm_retries.to_string()),
+        ("npm_config_fetch_timeout", npm_timeout.to_string()),
+        ("PIP_INDEX_URL", pypi_url.to_string()),
+    ];
+    if pypi_url.starts_with("http://")
+        && let Some(host) = url_host(pypi_url)
+    {
+        lines.push(("PIP_TRUSTED_HOST", host));
+    }
+    lines.extend([
+        ("PIP_RETRIES", pip_retries.to_string()),
+        ("PIP_TIMEOUT", pip_timeout.to_string()),
+        ("UV_INDEX_URL", pypi_url.to_string()),
+        ("UV_DEFAULT_INDEX", pypi_url.to_string()),
+        ("UV_HTTP_TIMEOUT", uv_timeout.to_string()),
+    ]);
+    if let Some(ca) = ca_cert_path.filter(|s| !s.trim().is_empty()) {
+        lines.push(("NODE_EXTRA_CA_CERTS", ca.trim().to_string()));
+        lines.push(("PIP_CERT", ca.trim().to_string()));
+        lines.push(("SSL_CERT_FILE", ca.trim().to_string()));
+        lines.push(("UV_NATIVE_TLS", "1".to_string()));
+    }
+    lines
+}
+
+#[allow(dead_code)]
 fn build_env_lines(
     host: &str,
     mode: &str,
@@ -214,32 +283,19 @@ fn build_env_lines(
 ) -> Vec<(&'static str, String)> {
     let index = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
     let npm = format!("http://{host}:{npm_port}");
-    // 与 K8s chart packagesRegistry.clientTimeouts 默认值保持一致
-    let (npm_retries, npm_timeout, pip_retries, pip_timeout, uv_timeout) = if mode == "online" {
-        ("1", "120000", "1", "60", "60")
-    } else {
-        ("0", "15000", "0", "15", "15")
-    };
-    vec![
-        ("npm_config_registry", npm),
-        ("npm_config_fetch_retries", npm_retries.to_string()),
-        ("npm_config_fetch_timeout", npm_timeout.to_string()),
-        ("PIP_INDEX_URL", index.clone()),
-        ("PIP_TRUSTED_HOST", host.to_string()),
-        ("PIP_RETRIES", pip_retries.to_string()),
-        ("PIP_TIMEOUT", pip_timeout.to_string()),
-        ("UV_INDEX_URL", index.clone()),
-        ("UV_DEFAULT_INDEX", index),
-        ("UV_HTTP_TIMEOUT", uv_timeout.to_string()),
-    ]
+    build_env_lines_for(&npm, &index, mode, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_env(
     apply: bool,
     remove: bool,
     status: bool,
     platform_dir: &Path,
     host: Option<&str>,
+    npm_url_arg: Option<&str>,
+    pypi_url_arg: Option<&str>,
+    ca_cert_path: Option<&str>,
 ) -> Result<()> {
     if [apply, remove, status].iter().filter(|x| **x).count() > 1 {
         bail!("--apply / --remove / --status 只能选一个");
@@ -309,7 +365,7 @@ pub fn run_env(
             platform_dir.display()
         );
         println!("  私服模式: {mode}  npm端口: {npm_port}  PyPI端口: {pypi_port}");
-        if stored_host.is_empty() {
+        if stored_host.is_empty() && env_value(&env_path, "PACKAGES_REGISTRY_NPM_URL").is_none() {
             println!("  平台接入: 未接入（执行 nuwax-cli pkg-registry env --apply）");
         } else {
             println!(
@@ -320,8 +376,19 @@ pub fn run_env(
                     "已关闭"
                 }
             );
-            println!("  npm/pnpm: http://{stored_host}:{npm_port}");
-            println!("  pip/uv  : http://{stored_host}:{pypi_port}/root/pypi/+simple/");
+            let stored_npm = env_value(&env_path, "PACKAGES_REGISTRY_NPM_URL")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("http://{stored_host}:{npm_port}"));
+            let stored_pypi = env_value(&env_path, "PACKAGES_REGISTRY_PYPI_INDEX_URL")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("http://{stored_host}:{pypi_port}/root/pypi/+simple/"));
+            println!("  npm/pnpm: {stored_npm}");
+            println!("  pip/uv  : {stored_pypi}");
+            if let Some(ca) =
+                env_value(&env_path, "PACKAGES_REGISTRY_CA_CERT_PATH").filter(|s| !s.is_empty())
+            {
+                println!("  CA 证书: {ca}");
+            }
             println!("  rcoder config.yml 注入块: {cfg_blocks}（期望 >=3）");
             println!("  docker-compose.yml rcoder 注入块: {compose_blocks}（期望 1）");
         }
@@ -338,34 +405,71 @@ pub fn run_env(
         );
     }
     let existing_host = env_value(&env_path, "PACKAGES_REGISTRY_HOST");
-    let host = match host {
-        Some(h) => h.to_string(),
-        None if existing_host.is_some() => existing_host.unwrap(),
-        None => detect_host_ip()
-            .context("无法自动探测宿主机 IP，请显式传入 --host <平台容器可访问的宿主机IP或域名>")?,
+    let legacy_host_needed = host.is_some() || npm_url_arg.is_none() || pypi_url_arg.is_none();
+    let host = if legacy_host_needed {
+        match host {
+            Some(h) => h.to_string(),
+            None if existing_host.as_deref().is_some_and(|h| !h.is_empty()) => {
+                existing_host.clone().unwrap()
+            }
+            None => detect_host_ip().context(
+                "无法自动探测宿主机 IP，请显式传入 --host <平台容器可访问的宿主机IP或域名>",
+            )?,
+        }
+    } else {
+        existing_host.clone().unwrap_or_default()
     };
-    if !valid_host(&host) {
+    if !host.is_empty() && !valid_host(&host) {
         bail!("host 含非法字符: {host}");
     }
+    let legacy_npm = format!("http://{host}:{npm_port}");
+    let legacy_pypi = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
+    let npm_url = match npm_url_arg {
+        Some(u) => {
+            valid_http_url(u, "--npm-url")?;
+            u.trim().trim_end_matches('/').to_string()
+        }
+        None => legacy_npm.clone(),
+    };
+    let pypi_url = match pypi_url_arg {
+        Some(u) => {
+            valid_http_url(u, "--pypi-url")?;
+            u.trim().to_string()
+        }
+        None => legacy_pypi.clone(),
+    };
+    if let Some(ca) = ca_cert_path
+        && (ca.trim().is_empty() || ca.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        bail!("--ca-cert-path 不能为空且不能包含空白/换行: {ca:?}");
+    }
 
-    let env_lines = build_env_lines(&host, &mode, npm_port, pypi_port);
-    let env_block: Vec<String> = vec![
+    let env_lines = build_env_lines_for(&npm_url, &pypi_url, &mode, ca_cert_path);
+    let mut env_block: Vec<String> = vec![
         "PACKAGES_REGISTRY_ENABLED=true".to_string(),
         format!("PACKAGES_REGISTRY_MODE={mode}"),
         format!("PACKAGES_REGISTRY_HOST={host}"),
-        format!("PACKAGES_REGISTRY_NPM_URL=http://{host}:{npm_port}"),
-        format!("PACKAGES_REGISTRY_PYPI_INDEX_URL=http://{host}:{pypi_port}/root/pypi/+simple/"),
-        format!("PACKAGES_REGISTRY_PYPI_TRUSTED_HOST={host}"),
+        format!("PACKAGES_REGISTRY_NPM_URL={npm_url}"),
+        format!("PACKAGES_REGISTRY_PYPI_INDEX_URL={pypi_url}"),
     ];
+    if pypi_url.starts_with("http://")
+        && let Some(h) = url_host(&pypi_url)
+    {
+        env_block.push(format!("PACKAGES_REGISTRY_PYPI_TRUSTED_HOST={h}"));
+    }
+    if let Some(ca) = ca_cert_path.filter(|s| !s.trim().is_empty()) {
+        env_block.push(format!("PACKAGES_REGISTRY_CA_CERT_PATH={}", ca.trim()));
+    }
     write_marked_env(&env_path, &env_block)?;
     let cfg_blocks = patch_rcoder_config(&rcoder_cfg, &env_lines, false)?;
     let compose_blocks = patch_platform_compose(&compose_path, &env_lines, false)?;
 
     println!("✅ 已把包私服接入平台配置:");
     println!("  platform-dir: {}", platform_dir.display());
-    println!(
-        "  模式: {mode}  访问地址: http://{host}:{npm_port} (npm) / http://{host}:{pypi_port}/root/pypi/+simple/ (PyPI)"
-    );
+    println!("  模式: {mode}  访问地址: {npm_url} (npm) / {pypi_url} (PyPI)");
+    if let Some(ca) = ca_cert_path.filter(|s| !s.trim().is_empty()) {
+        println!("  CA 证书路径（平台/沙箱容器内）: {}", ca.trim());
+    }
     println!(
         "  已更新文件: {}/.env, {}/config/rcoder/config.yml ({cfg_blocks} 处), {}/docker-compose.yml ({compose_blocks} 处)",
         platform_dir.display(),
@@ -402,6 +506,75 @@ mod tests {
         assert_eq!(
             map.get("npm_config_fetch_timeout").map(String::as_str),
             Some("120000")
+        );
+    }
+
+    #[test]
+    fn build_env_lines_https_omits_trusted_host_and_supports_ca() {
+        let lines = build_env_lines_for(
+            "https://npm.pkg.example.internal",
+            "https://pypi.pkg.example.internal/root/pypi/+simple/",
+            "offline",
+            Some("/etc/ssl/certs/nuwax-corp-ca.pem"),
+        );
+        let map: std::collections::HashMap<_, _> = lines.iter().cloned().collect();
+        assert!(!map.contains_key("PIP_TRUSTED_HOST"));
+        assert_eq!(
+            map.get("npm_config_registry").map(String::as_str),
+            Some("https://npm.pkg.example.internal")
+        );
+        assert_eq!(
+            map.get("PIP_INDEX_URL").map(String::as_str),
+            Some("https://pypi.pkg.example.internal/root/pypi/+simple/")
+        );
+        assert_eq!(
+            map.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
+            Some("/etc/ssl/certs/nuwax-corp-ca.pem")
+        );
+        assert_eq!(
+            map.get("PIP_CERT").map(String::as_str),
+            Some("/etc/ssl/certs/nuwax-corp-ca.pem")
+        );
+        assert_eq!(
+            map.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/ssl/certs/nuwax-corp-ca.pem")
+        );
+        assert_eq!(map.get("UV_NATIVE_TLS").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn build_env_lines_http_with_port_strips_trusted_host() {
+        let lines = build_env_lines_for(
+            "http://10.0.0.5:4873",
+            "http://pypi.internal:3141/root/pypi/+simple/",
+            "online",
+            None,
+        );
+        let map: std::collections::HashMap<_, _> = lines.iter().cloned().collect();
+        assert_eq!(
+            map.get("PIP_TRUSTED_HOST").map(String::as_str),
+            Some("pypi.internal")
+        );
+        assert_eq!(
+            map.get("npm_config_fetch_timeout").map(String::as_str),
+            Some("120000")
+        );
+    }
+
+    #[test]
+    fn url_validation_and_host_extraction() {
+        assert!(valid_http_url("https://npm.pkg.example.internal", "x").is_ok());
+        assert!(valid_http_url("http://10.0.0.5:4873", "x").is_ok());
+        assert!(valid_http_url("ftp://x", "x").is_err());
+        assert!(valid_http_url("https://bad host", "x").is_err());
+        assert!(valid_http_url("https://", "x").is_err());
+        assert_eq!(
+            url_host("https://pypi.pkg.example.internal/root/pypi/+simple/").as_deref(),
+            Some("pypi.pkg.example.internal")
+        );
+        assert_eq!(
+            url_host("http://pypi.internal:3141/root/pypi/+simple/").as_deref(),
+            Some("pypi.internal")
         );
     }
 
