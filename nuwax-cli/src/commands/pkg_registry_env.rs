@@ -264,6 +264,7 @@ fn build_env_lines_for(
     };
     let mut lines = vec![
         ("npm_config_registry", npm_url.to_string()),
+        ("BUN_CONFIG_REGISTRY", npm_url.to_string()),
         ("npm_config_fetch_retries", npm_retries.to_string()),
         ("npm_config_fetch_timeout", npm_timeout.to_string()),
         ("PIP_INDEX_URL", pypi_url.to_string()),
@@ -513,8 +514,9 @@ mod tests {
     fn build_env_lines_keys_are_complete() {
         let lines = build_env_lines("10.0.0.5", "offline", 4873, 3141);
         let names: Vec<&str> = lines.iter().map(|(k, _)| *k).collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         assert!(names.contains(&"npm_config_registry"));
+        assert!(names.contains(&"BUN_CONFIG_REGISTRY"));
         assert!(names.contains(&"UV_HTTP_TIMEOUT"));
         let lines_on = build_env_lines("h", "online", 4873, 3141);
         let map: std::collections::HashMap<_, _> = lines_on.into_iter().collect();
@@ -536,6 +538,10 @@ mod tests {
         assert!(!map.contains_key("PIP_TRUSTED_HOST"));
         assert_eq!(
             map.get("npm_config_registry").map(String::as_str),
+            Some("https://npm.pkg.example.internal")
+        );
+        assert_eq!(
+            map.get("BUN_CONFIG_REGISTRY").map(String::as_str),
             Some("https://npm.pkg.example.internal")
         );
         assert_eq!(
