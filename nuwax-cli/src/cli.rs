@@ -271,6 +271,10 @@ pub enum PkgRegistryCommand {
         /// ACME DNS-01 service URL containing provider credentials (required for --tls-mode acme-dns)
         #[arg(long)]
         acme_dns_service_url: Option<String>,
+        /// Certificate domains (comma separated) for ingress=pingap; default "<npm-host>,<pypi-host>".
+        /// Supports a leading wildcard (e.g. "*.pkg.example.com,pkg.example.com") for acme-dns/auto certs.
+        #[arg(long)]
+        cert_domains: Option<String>,
         /// Host HTTP port mapped to Pingap 80 (default 80; 0 not supported here, use env)
         #[arg(long)]
         http_port: Option<u16>,

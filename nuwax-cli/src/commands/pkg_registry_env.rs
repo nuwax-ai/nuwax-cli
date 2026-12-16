@@ -222,15 +222,30 @@ fn valid_http_url(value: &str, label: &str) -> Result<()> {
     if hostport.is_empty() {
         bail!("{label} 缺少主机名: {value}");
     }
+    if let Some(ipv6) = hostport.strip_prefix('[') {
+        let Some(end) = ipv6.find(']') else {
+            bail!("{label} IPv6 主机名缺少 ]: {value}");
+        };
+        if ipv6[..end].is_empty() {
+            bail!("{label} 缺少主机名: {value}");
+        }
+    } else if hostport.split(':').next().unwrap_or("").is_empty() {
+        bail!("{label} 缺少主机名: {value}");
+    }
     Ok(())
 }
 
-/// 从 http(s) URL 中提取 host（不含端口/路径）
+/// 从 http(s) URL 中提取 host（不含端口/路径；IPv6 保留方括号）
 fn url_host(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let hostport = rest.split('/').next()?;
+    if let Some(ipv6) = hostport.strip_prefix('[') {
+        let end = ipv6.find(']')?;
+        let host = &ipv6[..end];
+        return (!host.is_empty()).then(|| format!("[{host}]"));
+    }
     let host = hostport.split(':').next()?;
     (!host.is_empty()).then(|| host.to_string())
 }
@@ -568,6 +583,9 @@ mod tests {
         assert!(valid_http_url("ftp://x", "x").is_err());
         assert!(valid_http_url("https://bad host", "x").is_err());
         assert!(valid_http_url("https://", "x").is_err());
+        assert!(valid_http_url("http://:3141/root", "x").is_err());
+        assert!(valid_http_url("http://[::1]:3141/root", "x").is_ok());
+        assert_eq!(url_host("http://[::1]:3141/root").as_deref(), Some("[::1]"));
         assert_eq!(
             url_host("https://pypi.pkg.example.internal/root/pypi/+simple/").as_deref(),
             Some("pypi.pkg.example.internal")

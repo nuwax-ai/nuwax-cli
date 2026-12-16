@@ -48,6 +48,7 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             tls_mode,
             acme_dns_provider,
             acme_dns_service_url,
+            cert_domains,
             http_port,
             https_port,
         } => {
@@ -60,6 +61,7 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
                 tls_mode,
                 acme_dns_provider,
                 acme_dns_service_url,
+                cert_domains,
                 http_port,
                 https_port,
             };
@@ -211,6 +213,7 @@ struct IngressOptions {
     tls_mode: Option<String>,
     acme_dns_provider: Option<String>,
     acme_dns_service_url: Option<String>,
+    cert_domains: Option<String>,
     http_port: Option<u16>,
     https_port: Option<u16>,
 }
@@ -244,6 +247,188 @@ fn valid_public_host(host: &str) -> bool {
                 && !label.ends_with('-')
                 && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         })
+}
+
+/// 合法证书域名（允许最左侧通配符 `*.`）
+fn valid_cert_domain(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix("*.") {
+        !rest.starts_with('.') && valid_public_host(rest)
+    } else {
+        valid_public_host(host)
+    }
+}
+
+/// 解析逗号分隔的证书域名列表（去空白、去重；空列表/非法域名报错）
+fn parse_cert_domains(raw: &str) -> Result<Vec<String>> {
+    let mut domains: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let domain = part.trim();
+        if domain.is_empty() {
+            bail!("--cert-domains 不能包含空项: {raw}");
+        }
+        if !valid_cert_domain(domain) {
+            bail!("--cert-domains 域名非法: {domain}");
+        }
+        if !domains.iter().any(|d| d == domain) {
+            domains.push(domain.to_string());
+        }
+    }
+    if domains.is_empty() {
+        bail!("--cert-domains 不能为空");
+    }
+    Ok(domains)
+}
+
+/// 从证书 SAN 列表匹配域名/通配符（大小写不敏感；通配符只匹配一级标签）
+fn san_matches(pattern: &str, domain: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
+    let domain = domain.trim().to_ascii_lowercase();
+    if pattern == domain {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        domain.strip_suffix(suffix).is_some_and(|prefix| {
+            prefix.ends_with('.') && prefix.len() > 1 && !prefix[..prefix.len() - 1].contains('.')
+        })
+    } else {
+        false
+    }
+}
+
+/// 读取证书 SAN（DNS/IP），解析失败返回错误；无 openssl 时返回 None 表示跳过检查
+fn cert_san_entries(cert: &Path) -> Result<Option<Vec<String>>> {
+    if !openssl_available() {
+        return Ok(None);
+    }
+    let output = Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(cert)
+        .args(["-noout", "-text"])
+        .output()
+        .with_context(|| format!("读取证书 SAN 失败: {}", cert.display()))?;
+    if !output.status.success() {
+        bail!(
+            "解析证书失败 {}: {}",
+            cert.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    let mut in_san = false;
+    for line in text.lines() {
+        if line.contains("X509v3 Subject Alternative Name") {
+            in_san = true;
+            continue;
+        }
+        if !in_san {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !entries.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if trimmed.ends_with(':') && !trimmed.contains("DNS:") && !trimmed.contains("IP Address:") {
+            break;
+        }
+        for part in trimmed.split(',') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("DNS:") {
+                entries.push(format!("DNS:{}", v.trim().to_ascii_lowercase()));
+            } else if let Some(v) = part.strip_prefix("IP Address:") {
+                if let Ok(ip) = v.trim().parse::<std::net::IpAddr>() {
+                    entries.push(format!("IP:{ip}"));
+                }
+            }
+        }
+    }
+    Ok(Some(entries))
+}
+
+/// 证书 SAN 是否覆盖全部域名（无 openssl 时跳过校验视为覆盖）
+fn cert_covers_domains(cert: &Path, domains: &[String]) -> Result<bool> {
+    let Some(entries) = cert_san_entries(cert)? else {
+        return Ok(true);
+    };
+    for domain in domains {
+        if let Ok(ip) = domain.parse::<std::net::IpAddr>() {
+            let wanted = format!("IP:{ip}");
+            if !entries.iter().any(|e| e == &wanted) {
+                return Ok(false);
+            }
+        } else {
+            let matched = entries.iter().any(|e| {
+                e.strip_prefix("DNS:")
+                    .is_some_and(|pattern| san_matches(pattern, domain))
+            });
+            if !matched {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+type FileSnapshot = Vec<(PathBuf, Option<PathBuf>, Option<u32>)>;
+
+/// 备份指定文件（存在则复制到 backup_dir，不存在则记录 None），用于失败回滚
+fn snapshot_config_files(paths: &[PathBuf], backup_dir: &Path) -> Result<FileSnapshot> {
+    fs::create_dir_all(backup_dir)
+        .with_context(|| format!("创建回滚备份目录失败: {}", backup_dir.display()))?;
+    let mut snap = Vec::with_capacity(paths.len());
+    for (idx, path) in paths.iter().enumerate() {
+        if path.is_file() {
+            let backup = backup_dir.join(format!("{idx}"));
+            fs::copy(path, &backup).with_context(|| {
+                format!("备份配置失败: {} -> {}", path.display(), backup.display())
+            })?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(path)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            snap.push((path.clone(), Some(backup), mode));
+        } else {
+            snap.push((path.clone(), None, None));
+        }
+    }
+    Ok(snap)
+}
+
+/// 恢复 snapshot_config_files 记录的文件；原先不存在的文件会被删除
+fn restore_config_files(snap: &FileSnapshot) {
+    for (target, backup, mode) in snap {
+        match backup {
+            Some(backup) => {
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = fs::copy(backup, target) {
+                    warn!("回滚文件失败 {}: {e:#}", target.display());
+                    continue;
+                }
+                #[cfg(unix)]
+                if let Some(mode) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(target, fs::Permissions::from_mode(*mode));
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+            None => {
+                if target.exists() {
+                    let _ = fs::remove_file(target);
+                }
+            }
+        }
+    }
 }
 
 /// 找 manifest 中 Pingap 入口镜像
@@ -335,9 +520,9 @@ fn run_openssl(args: &[&str], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// 自动生成内部根 CA 与覆盖 npm/pypi 域名的服务器证书（写入 <root>/certs/：
+/// 自动生成内部根 CA 与覆盖指定域名列表的服务器证书（写入 <root>/certs/：
 /// ca.crt/ca.key、tls.crt/tls.key）。仅用于 --tls-mode auto。
-fn generate_self_signed_tls(root: &Path, npm_host: &str, pypi_host: &str) -> Result<()> {
+fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
     if !openssl_available() {
         bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
     }
@@ -351,16 +536,28 @@ fn generate_self_signed_tls(root: &Path, npm_host: &str, pypi_host: &str) -> Res
             &ca_cnf,
             "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=Nuwax Package Registry Root CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
         )?;
+        let cn = domains.first().context("内部错误：auto TLS 缺少证书域名")?;
+        let san = domains
+            .iter()
+            .map(|d| {
+                if d.parse::<std::net::IpAddr>().is_ok() {
+                    format!("IP:{d}")
+                } else {
+                    format!("DNS:{d}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let req_cnf = tmp.join("req.cnf");
         fs::write(
             &req_cnf,
-            format!("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN={npm_host}\n"),
+            format!("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN={cn}\n"),
         )?;
         let ext_cnf = tmp.join("ext.cnf");
         fs::write(
             &ext_cnf,
             format!(
-                "[v3_req]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{npm_host},DNS:{pypi_host}\n"
+                "[v3_req]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n"
             ),
         )?;
         let ca_crt = tmp.join("ca.crt");
@@ -578,6 +775,46 @@ fn resolve_install_ingress(
     }
     let existing_cert = reg.root().join("certs").join("tls.crt");
     let existing_key = reg.root().join("certs").join("tls.key");
+    let cert_domains_raw = if let Some(raw) = opts.cert_domains.as_deref() {
+        parse_cert_domains(raw)?.join(",")
+    } else if opts.npm_host.is_some() || opts.pypi_host.is_some() {
+        format!("{npm_host},{pypi_host}")
+    } else if let Some(existing_domains) = existing
+        .get("PINGAP_CERT_DOMAINS")
+        .filter(|s| !s.trim().is_empty())
+    {
+        parse_cert_domains(existing_domains)?.join(",")
+    } else {
+        format!("{npm_host},{pypi_host}")
+    };
+    let cert_domains_list = parse_cert_domains(&cert_domains_raw)?;
+    if acme_http && cert_domains_list.iter().any(|d| d.starts_with("*.")) {
+        bail!(
+            "ACME HTTP-01 不支持通配符证书域名（{}）；请改用 --tls-mode acme-dns 或提供具体域名",
+            cert_domains_list.join(",")
+        );
+    }
+    let http_port = match opts.http_port {
+        Some(p) => Some(p),
+        None => existing
+            .get("PINGAP_HTTP_PORT")
+            .and_then(|v| v.parse().ok()),
+    };
+    let https_port = match opts.https_port {
+        Some(p) => Some(p),
+        None => existing
+            .get("PINGAP_HTTPS_PORT")
+            .and_then(|v| v.parse().ok()),
+    };
+    if let Some(p) = https_port
+        && p == 0
+    {
+        bail!("--https-port 不能为 0");
+    }
+    let pypi_public_url = match https_port {
+        Some(p) if p != 443 => format!("https://{pypi_host}:{p}"),
+        _ => format!("https://{pypi_host}"),
+    };
     let mut tls_src = None;
     let mut auto_generate_tls = false;
     let mut acme_dns_provider = None;
@@ -633,23 +870,51 @@ fn resolve_install_ingress(
             opts.tls_key.as_ref().expect("checked"),
         );
         validate_tls_pair(c, k)?;
+        if !cert_covers_domains(c, &cert_domains_list)? {
+            bail!(
+                "--tls-cert 的 SAN 未覆盖证书域名（{}）；请更换证书或调整 --cert-domains",
+                cert_domains_list.join(",")
+            );
+        }
         tls_src = Some((c.clone(), k.clone()));
-    } else if requested_mode == "manual" {
+    } else if requested_mode == "manual" || requested_mode == "static" {
         validate_tls_pair(&existing_cert, &existing_key).with_context(|| {
             "--tls-mode manual 需要证书：请提供 --tls-cert/--tls-key 或预置 certs/tls.crt|tls.key"
         })?;
+        if !cert_covers_domains(&existing_cert, &cert_domains_list)? {
+            bail!(
+                "已有证书的 SAN 未覆盖证书域名（{}）；请提供新的证书或预置 certs/tls.crt|tls.key",
+                cert_domains_list.join(",")
+            );
+        }
     } else {
-        match validate_tls_pair(&existing_cert, &existing_key) {
-            Ok(()) => {}
+        let need_generate = match validate_tls_pair(&existing_cert, &existing_key) {
+            Ok(()) => match cert_covers_domains(&existing_cert, &cert_domains_list) {
+                Ok(true) => false,
+                Ok(false) => {
+                    warn!(
+                        "已有证书 SAN 未覆盖域名（{}），--tls-mode auto 将重新生成",
+                        cert_domains_list.join(",")
+                    );
+                    true
+                }
+                Err(e) => {
+                    warn!("无法检查已有证书 SAN（{e:#}），--tls-mode auto 将重新生成");
+                    true
+                }
+            },
             Err(e) => {
                 if existing_cert.exists() || existing_key.exists() {
                     warn!("已有证书文件不可用，--tls-mode auto 将重新生成: {e:#}");
                 }
-                if !openssl_available() {
-                    bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
-                }
-                auto_generate_tls = true;
+                true
             }
+        };
+        if need_generate {
+            if !openssl_available() {
+                bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
+            }
+            auto_generate_tls = true;
         }
     }
     let pingap_tls_mode = if acme_http {
@@ -662,39 +927,12 @@ fn resolve_install_ingress(
         "auto".to_string()
     };
     let config_keep = is_acme;
-    let hosts_changed = opts.npm_host.is_some() || opts.pypi_host.is_some();
-    let cert_domains = if hosts_changed {
-        format!("{npm_host},{pypi_host}")
-    } else {
-        existing
-            .get("PINGAP_CERT_DOMAINS")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("{npm_host},{pypi_host}"))
-    };
-    let http_port = match opts.http_port {
-        Some(p) => Some(p),
-        None => existing
-            .get("PINGAP_HTTP_PORT")
-            .and_then(|v| v.parse().ok()),
-    };
-    let https_port = match opts.https_port {
-        Some(p) => Some(p),
-        None => existing
-            .get("PINGAP_HTTPS_PORT")
-            .and_then(|v| v.parse().ok()),
-    };
-    if let Some(p) = https_port
-        && p == 0
-    {
-        bail!("--https-port 不能为 0");
-    }
     Ok(IngressPlan {
         mode,
         npm_host: Some(npm_host),
         pypi_host: Some(pypi_host.clone()),
-        cert_domains: Some(cert_domains),
-        pypi_public_url: Some(format!("https://{pypi_host}")),
+        cert_domains: Some(cert_domains_raw),
+        pypi_public_url: Some(pypi_public_url),
         http_port,
         https_port,
         image_tag,
@@ -1184,11 +1422,24 @@ async fn install_staged(
     let htpasswd_path = reg.root().join("config").join("verdaccio").join("htpasswd");
     let htpasswd_existed = htpasswd_path.is_file();
     let saved_src = snapshot_src_files(&src_dir, reg.root(), &src_backup)?;
+    let certs_dir = reg.root().join("certs");
+    let config_snapshot = snapshot_config_files(
+        &[
+            reg.env_path(),
+            reg.root().join("manifest.json"),
+            certs_dir.join("tls.crt"),
+            certs_dir.join("tls.key"),
+            certs_dir.join("ca.crt"),
+            certs_dir.join("ca.key"),
+        ],
+        &staging.join("config-backup"),
+    )?;
     let rollback = |data_dir: &Path, backup: &Option<PathBuf>| {
         if let Some(b) = backup {
             restore_data_backup(data_dir, b);
         }
         restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+        restore_config_files(&config_snapshot);
     };
     if let Err(e) = bundle::copy_src_tree(&src_dir, reg.root()) {
         rollback(&data_dir, &backup);
@@ -1277,13 +1528,23 @@ async fn install_staged(
             ));
             ingress_updates.push((
                 "PINGAP_ACME_DNS_SERVICE_URL".to_string(),
-                ingress_plan.acme_dns_service_url.clone().unwrap_or_default(),
+                ingress_plan
+                    .acme_dns_service_url
+                    .clone()
+                    .unwrap_or_default(),
             ));
         } else {
-            // 非 ACME 模式不使用 DNS API 凭据，避免切换模式后残留
+            // 非 ACME 模式不使用 DNS API 凭据/内部 CA 环境变量，避免切换模式后残留
             ingress_updates.push(("PINGAP_ACME_DNS_PROVIDER".to_string(), String::new()));
             ingress_updates.push(("PINGAP_ACME_DNS_SERVICE_URL".to_string(), String::new()));
+            ingress_updates.push(("PINGAP_CA_CERT".to_string(), String::new()));
         }
+    } else if ingress_plan.mode == "none" {
+        // 关闭入口时清空 ACME 凭据与自签 CA 信任变量（保留证书文件供后续恢复）
+        ingress_updates.push(("PINGAP_ACME_DNS_PROVIDER".to_string(), String::new()));
+        ingress_updates.push(("PINGAP_ACME_DNS_SERVICE_URL".to_string(), String::new()));
+        ingress_updates.push(("PINGAP_CA_CERT".to_string(), String::new()));
+        ingress_updates.push(("PINGAP_CONFIG_KEEP".to_string(), "0".to_string()));
     }
     if let Some(tag) = &ingress_plan.image_tag {
         ingress_updates.push(("PINGAP_IMAGE_TAG".to_string(), tag.clone()));
@@ -1299,20 +1560,18 @@ async fn install_staged(
         return Err(e);
     }
     if ingress_plan.auto_generate_tls {
-        let npm_host = ingress_plan
-            .npm_host
+        let cert_domains = ingress_plan
+            .cert_domains
             .as_deref()
-            .context("内部错误：auto TLS 缺少 npm_host")?;
-        let pypi_host = ingress_plan
-            .pypi_host
-            .as_deref()
-            .context("内部错误：auto TLS 缺少 pypi_host")?;
-        if let Err(e) = generate_self_signed_tls(reg.root(), npm_host, pypi_host) {
+            .context("内部错误：auto TLS 缺少证书域名")?;
+        let domains = parse_cert_domains(cert_domains)?;
+        if let Err(e) = generate_self_signed_tls(reg.root(), &domains) {
             rollback(&data_dir, &backup);
             return Err(e);
         }
         println!(
-            "已自动生成内部 CA 与服务器证书：{}（ca.key 保留在管理员侧，请将 ca.crt 分发给客户端/沙箱镜像）",
+            "已自动生成内部 CA 与服务器证书（SAN: {}）：{}（ca.key 保留在管理员侧，请将 ca.crt 分发给客户端/沙箱镜像）",
+            domains.join(","),
             reg.root().join("certs").join("ca.crt").display()
         );
     }
@@ -1330,6 +1589,7 @@ async fn install_staged(
     }
     if ingress_plan.mode == "pingap"
         && !ingress_plan.config_keep
+        && ingress_plan.pingap_tls_mode == "auto"
         && reg.root().join("certs").join("ca.crt").is_file()
         && let Err(e) = set_env_values(
             &reg.env_path(),
@@ -1430,13 +1690,35 @@ async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Resul
             .map(String::as_str)
             .unwrap_or("static");
         if !tls_mode.starts_with("acme") {
-            validate_tls_pair(
-                &reg.root().join("certs").join("tls.crt"),
-                &reg.root().join("certs").join("tls.key"),
-            )
-            .context(
+            let cert = reg.root().join("certs").join("tls.crt");
+            let key = reg.root().join("certs").join("tls.key");
+            validate_tls_pair(&cert, &key).context(
                 "已启用 HTTPS 入口，但证书文件缺失/无效；请先在 certs/ 放置 tls.crt/tls.key",
             )?;
+            let domains_raw = existing_env
+                .get("PINGAP_CERT_DOMAINS")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    format!(
+                        "{},{}",
+                        existing_env
+                            .get("NPM_PUBLIC_HOST")
+                            .cloned()
+                            .unwrap_or_default(),
+                        existing_env
+                            .get("PYPI_PUBLIC_HOST")
+                            .cloned()
+                            .unwrap_or_default()
+                    )
+                });
+            let domains = parse_cert_domains(&domains_raw)?;
+            if !cert_covers_domains(&cert, &domains)? {
+                bail!(
+                    "已启用 HTTPS 入口，但证书 SAN 未覆盖域名（{}）；请更换 certs/tls.crt|tls.key",
+                    domains.join(",")
+                );
+            }
         }
     }
     cleanup_stale_staging(reg.root());
@@ -1475,6 +1757,14 @@ async fn update_package_staged(
     let src_dir = staging.join("src");
     let src_backup = staging.join("src-backup");
     let saved_src = snapshot_src_files(&src_dir, reg.root(), &src_backup)?;
+    let config_snapshot = snapshot_config_files(
+        &[reg.env_path(), reg.root().join("manifest.json")],
+        &staging.join("config-backup"),
+    )?;
+    let restore_all = || {
+        restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+        restore_config_files(&config_snapshot);
+    };
 
     // 先停服务再重写 compose 源：镜像/配置（mounted 的 verdaccio config 等）要重新加载，
     // 仅靠 compose up -d 在 compose 规格未变时不会重建容器
@@ -1500,7 +1790,7 @@ async fn update_package_staged(
         Ok(())
     })();
     if let Err(e) = write_result {
-        restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+        restore_all();
         return Err(e);
     }
 
@@ -1510,7 +1800,7 @@ async fn update_package_staged(
         Err(e) => Err(e),
     };
     if let Err(e) = start_result {
-        restore_src_snapshot(reg.root(), &src_backup, &saved_src);
+        restore_all();
         let _ = reg.up().await;
         return Err(e).context("启动更新后的包私服失败，已回滚配置");
     }
@@ -1822,6 +2112,9 @@ async fn status() -> Result<()> {
         println!("  HTTPS 入口: 未启用（REGISTRY_INGRESS={ingress}）");
     }
     for s in &services {
+        if s.name == "pingap" && ingress != "pingap" {
+            continue;
+        }
         println!("  {:<10} {:?}  {}", s.name, s.status, s.image);
     }
     match bundle::check_data_integrity(&reg.data_dir()) {
@@ -1960,16 +2253,61 @@ async fn doctor() -> Result<()> {
                 .get("PINGAP_TLS_MODE")
                 .cloned()
                 .unwrap_or_else(|| "static".to_string());
-            if tls_mode.starts_with("acme") {
+            if tls_mode == "acme-dns" {
+                let provider = map
+                    .get("PINGAP_ACME_DNS_PROVIDER")
+                    .cloned()
+                    .unwrap_or_default();
+                let service_url = map
+                    .get("PINGAP_ACME_DNS_SERVICE_URL")
+                    .cloned()
+                    .unwrap_or_default();
+                if matches!(
+                    provider.as_str(),
+                    "ali" | "cf" | "huawei" | "tencent" | "webhook"
+                ) && !service_url.trim().is_empty()
+                {
+                    println!(
+                        "    ✓ HTTPS 入口证书: ACME DNS-01（provider={provider}）由 Pingap 自动申请/续期"
+                    );
+                } else {
+                    println!(
+                        "    ✗ ACME DNS-01 配置不完整: PINGAP_ACME_DNS_PROVIDER={provider:?} PINGAP_ACME_DNS_SERVICE_URL 为空或 provider 不支持"
+                    );
+                    critical += 1;
+                }
+            } else if tls_mode.starts_with("acme") {
                 println!("    ✓ HTTPS 入口证书: ACME 模式（{tls_mode}）由 Pingap 自动申请/续期");
             } else {
                 let cert = reg.root().join("certs").join("tls.crt");
                 let key = reg.root().join("certs").join("tls.key");
+                let mut cert_ok = true;
                 match validate_tls_pair(&cert, &key) {
                     Ok(()) => println!("    ✓ HTTPS 入口证书可读且与私钥匹配"),
                     Err(e) => {
                         println!("    ✗ HTTPS 入口证书无效: {e:#}");
                         critical += 1;
+                        cert_ok = false;
+                    }
+                }
+                if cert_ok {
+                    let domains_raw = map
+                        .get("PINGAP_CERT_DOMAINS")
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("{npm_host},{pypi_host}"));
+                    match parse_cert_domains(&domains_raw).and_then(|domains| {
+                        cert_covers_domains(&cert, &domains).map(|ok| (domains, ok))
+                    }) {
+                        Ok((_, true)) => println!("    ✓ HTTPS 入口证书 SAN 覆盖配置域名"),
+                        Ok((domains, false)) => {
+                            println!("    ✗ HTTPS 入口证书 SAN 未覆盖域名: {}", domains.join(","));
+                            critical += 1;
+                        }
+                        Err(e) => {
+                            println!("    ✗ 无法校验证书 SAN: {e:#}");
+                            critical += 1;
+                        }
                     }
                 }
             }
@@ -2011,10 +2349,13 @@ async fn doctor() -> Result<()> {
                     Ok(o) if o.status.success() => {
                         println!("    ✓ pingap 配置校验通过 (-t --strict)")
                     }
-                    Ok(o) => println!(
-                        "    ✗ pingap 配置校验失败: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
+                    Ok(o) => {
+                        println!(
+                            "    ✗ pingap 配置校验失败: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        );
+                        critical += 1;
+                    }
                     Err(e) => println!("    ⚠️ 无法执行 pingap 配置校验: {e}"),
                 }
             }
@@ -2192,7 +2533,11 @@ mod tests {
         }
         let root = std::env::temp_dir().join(format!("pkgreg-autotls-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        generate_self_signed_tls(&root, "npm.pkg.test", "pypi.pkg.test").unwrap();
+        generate_self_signed_tls(
+            &root,
+            &["npm.pkg.test".to_string(), "pypi.pkg.test".to_string()],
+        )
+        .unwrap();
         let certs = root.join("certs");
         for name in ["ca.crt", "ca.key", "tls.crt", "tls.key"] {
             assert!(certs.join(name).is_file(), "missing {name}");
@@ -2236,6 +2581,91 @@ mod tests {
             assert_eq!(key_mode, 0o600);
             assert_eq!(ca_key_mode, 0o600);
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ingress_host_change_checks_cert_san() {
+        if !openssl_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pkgreg-san-plan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let reg = PkgRegistry::at(root.clone()).unwrap();
+        let manifest = bundle::BundleManifest {
+            schema_version: 1,
+            kind: "registry".to_string(),
+            bundle_version: "0.1.0".to_string(),
+            arch: "amd64".to_string(),
+            created_at: String::new(),
+            data_rev: String::new(),
+            images: vec![bundle::BundleImage {
+                image: "packages-registry/pingap:0.17.0-registry-r4".to_string(),
+                tar: "images/pingap.tar".to_string(),
+                sha256: String::new(),
+            }],
+            devpi_entrypoint_sha256: String::new(),
+            devpi_root_reset_sha256: String::new(),
+            packages: Default::default(),
+        };
+        generate_self_signed_tls(
+            &root,
+            &[
+                "npm.old.test".to_string(),
+                "pypi.old.test".to_string(),
+                "*.wild.test".to_string(),
+            ],
+        )
+        .unwrap();
+        let certs = root.join("certs");
+        assert!(
+            cert_covers_domains(
+                &certs.join("tls.crt"),
+                &["npm.old.test".to_string(), "pypi.old.test".to_string()]
+            )
+            .unwrap()
+        );
+        assert!(cert_covers_domains(&certs.join("tls.crt"), &["a.wild.test".to_string()]).unwrap());
+        assert!(
+            !cert_covers_domains(&certs.join("tls.crt"), &["a.b.wild.test".to_string()]).unwrap()
+        );
+
+        let auto_old = IngressOptions {
+            mode: Some("pingap".to_string()),
+            npm_host: Some("npm.old.test".to_string()),
+            pypi_host: Some("pypi.old.test".to_string()),
+            ..Default::default()
+        };
+        let plan = resolve_install_ingress(&reg, &manifest, &auto_old, &HashMap::new()).unwrap();
+        assert!(!plan.auto_generate_tls);
+
+        let auto_new = IngressOptions {
+            npm_host: Some("npm.new.test".to_string()),
+            pypi_host: Some("pypi.new.test".to_string()),
+            ..auto_old.clone()
+        };
+        let plan = resolve_install_ingress(&reg, &manifest, &auto_new, &HashMap::new()).unwrap();
+        assert!(plan.auto_generate_tls);
+
+        let manual_new = IngressOptions {
+            tls_mode: Some("manual".to_string()),
+            ..auto_new
+        };
+        assert!(resolve_install_ingress(&reg, &manifest, &manual_new, &HashMap::new()).is_err());
+
+        let static_missing = {
+            let _ = fs::remove_file(certs.join("tls.crt"));
+            IngressOptions {
+                mode: Some("pingap".to_string()),
+                npm_host: Some("npm.old.test".to_string()),
+                pypi_host: Some("pypi.old.test".to_string()),
+                ..Default::default()
+            }
+        };
+        let _ = fs::remove_file(certs.join("tls.key"));
+        let mut static_env = HashMap::new();
+        static_env.insert("PINGAP_TLS_MODE".to_string(), "static".to_string());
+        assert!(resolve_install_ingress(&reg, &manifest, &static_missing, &static_env).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2284,6 +2714,20 @@ mod tests {
     }
 
     #[test]
+    fn generate_auto_tls_ip_san() {
+        if !openssl_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pkgreg-iptls-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        generate_self_signed_tls(&root, &["10.0.0.5".to_string(), "npm.pkg.test".to_string()])
+            .unwrap();
+        let cert = root.join("certs").join("tls.crt");
+        assert!(cert_covers_domains(&cert, &["10.0.0.5".to_string()]).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn resolve_ingress_acme_modes() {
         let root = std::env::temp_dir().join(format!("pkgreg-acme-plan-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
@@ -2296,7 +2740,7 @@ mod tests {
             created_at: String::new(),
             data_rev: String::new(),
             images: vec![bundle::BundleImage {
-                image: "packages-registry/pingap:0.17.0-registry-r3".to_string(),
+                image: "packages-registry/pingap:0.17.0-registry-r4".to_string(),
                 tar: "images/pingap.tar".to_string(),
                 sha256: String::new(),
             }],
@@ -2341,11 +2785,47 @@ mod tests {
         assert_eq!(plan.acme_dns_provider.as_deref(), Some("cf"));
         assert!(plan.acme_dns_service_url.is_some());
 
+        let with_port = IngressOptions {
+            https_port: Some(8443),
+            ..dns.clone()
+        };
+        let plan = resolve_install_ingress(&reg, &manifest, &with_port, &HashMap::new()).unwrap();
+        assert_eq!(
+            plan.pypi_public_url.as_deref(),
+            Some("https://pypi.example.com:8443")
+        );
+
         let bad_provider = IngressOptions {
             acme_dns_provider: Some("unknown".to_string()),
             ..dns.clone()
         };
         assert!(resolve_install_ingress(&reg, &manifest, &bad_provider, &HashMap::new()).is_err());
+
+        let wildcard_dns = IngressOptions {
+            cert_domains: Some("*.example.com, example.com".to_string()),
+            ..dns.clone()
+        };
+        let plan =
+            resolve_install_ingress(&reg, &manifest, &wildcard_dns, &HashMap::new()).unwrap();
+        assert_eq!(
+            plan.cert_domains.as_deref(),
+            Some("*.example.com,example.com")
+        );
+
+        let wildcard_http = IngressOptions {
+            cert_domains: Some("*.example.com,example.com".to_string()),
+            ..http.clone()
+        };
+        let err = resolve_install_ingress(&reg, &manifest, &wildcard_http, &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP-01 不支持通配符"), "unexpected: {err}");
+
+        let bad_domains = IngressOptions {
+            cert_domains: Some("bad host".to_string()),
+            ..http.clone()
+        };
+        assert!(resolve_install_ingress(&reg, &manifest, &bad_domains, &HashMap::new()).is_err());
 
         let conflict = IngressOptions {
             tls_cert: Some(PathBuf::from("/tmp/x.crt")),
