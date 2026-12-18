@@ -258,7 +258,9 @@ fn build_env_lines_for(
 ) -> Vec<(&'static str, String)> {
     // 与 K8s chart packagesRegistry.clientTimeouts 默认值保持一致
     let (npm_retries, npm_timeout, pip_retries, pip_timeout, uv_timeout) = if mode == "online" {
-        ("1", "120000", "1", "60", "60")
+        // 首次回源可能触发 devpi 拉取上游全量项目列表（耗时数十秒），
+        // pip/uv 超时需不小于 devpi 的 DEVPI_REQUEST_TIMEOUT（默认 180s）。
+        ("1", "120000", "1", "180", "180")
     } else {
         ("0", "15000", "0", "15", "15")
     };

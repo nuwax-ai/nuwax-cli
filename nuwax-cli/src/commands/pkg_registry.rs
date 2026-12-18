@@ -1403,10 +1403,12 @@ async fn install_staged(
         replace_data_with_staging(reg, sd).await?
     } else {
         if !data_dir.exists() {
-            // 先建好 bind mount 源目录，避免 docker compose 以 root 身份创建
-            fs::create_dir_all(data_dir.join("verdaccio"))
+            // 先建好 bind mount 源目录及各自的数据子目录，避免 docker compose 以 root 身份创建；
+            // devpi 的 +files 目录是首次缓存下载时才惰性创建的，这里预创建空目录，保证
+            // 空缓存安装后 verify/status 即可通过，不会误报“数据不完整”。
+            fs::create_dir_all(data_dir.join("verdaccio").join("data"))
                 .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
-            fs::create_dir_all(data_dir.join("devpi"))?;
+            fs::create_dir_all(data_dir.join("devpi").join("+files"))?;
             println!(
                 "未提供 --data：已初始化空数据目录（可稍后 update-data 导入）{}",
                 data_dir.display()

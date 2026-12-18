@@ -244,9 +244,11 @@ pub fn check_data_integrity(data_dir: &Path) -> Result<DataCounts> {
             );
         }
     }
+    // devpi 的 +files 目录由服务端在首次缓存文件时才创建；刚初始化尚未下载过包时
+    // 缺失属于合法空缓存状态，按 0 个文件处理，不应误报数据不完整。
     let files_dir = devpi.join("+files");
-    if !files_dir.is_dir() {
-        bail!("devpi 数据不完整: 缺少目录 {}", files_dir.display());
+    if files_dir.exists() && !files_dir.is_dir() {
+        bail!("devpi 数据不完整: {} 不是目录", files_dir.display());
     }
     let verd = data_dir.join("verdaccio").join("data");
     if !verd.is_dir() {
@@ -255,8 +257,10 @@ pub fn check_data_integrity(data_dir: &Path) -> Result<DataCounts> {
 
     let mut counts = DataCounts::default();
     counts.npm_packages = count_npm_packages(&verd)?;
-    counts.devpi_files = count_files(&files_dir)?;
-    counts.devpi_wheels = count_npm_packages_like_wheels(&files_dir);
+    if files_dir.is_dir() {
+        counts.devpi_files = count_files(&files_dir)?;
+        counts.devpi_wheels = count_npm_packages_like_wheels(&files_dir);
+    }
     Ok(counts)
 }
 
@@ -604,6 +608,17 @@ mod tests {
         let counts = check_data_integrity(&tmp).unwrap();
         assert_eq!(counts.npm_packages, 1);
         assert_eq!(counts.devpi_files, 0);
+    }
+
+    #[test]
+    fn integrity_allows_missing_devpi_plus_files() {
+        let tmp = std::env::temp_dir().join("prego-int-no-plusfiles");
+        let _ = fs::remove_dir_all(&tmp);
+        make_data(&tmp);
+        fs::remove_dir_all(tmp.join("devpi").join("+files")).unwrap();
+        let counts = check_data_integrity(&tmp).unwrap();
+        assert_eq!(counts.devpi_files, 0);
+        assert_eq!(counts.devpi_wheels, 0);
     }
 
     #[test]
