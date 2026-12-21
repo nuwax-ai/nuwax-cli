@@ -220,6 +220,7 @@ pub enum CacheCommand {
 /// Naming note: avoids `registry` (already used for the Docker image registry
 /// / slim channel, see `AutoUpgradeDeployCommand::RegistryDeploy`).
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum PkgRegistryCommand {
     /// Install registry software package (images + compose source); optionally import a data package
     Install {
@@ -391,6 +392,7 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     /// Show service status and version information
     Status,

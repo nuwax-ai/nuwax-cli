@@ -427,12 +427,12 @@ pub fn run_env(
     let host = if legacy_host_needed {
         match host {
             Some(h) => h.to_string(),
-            None if existing_host.as_deref().is_some_and(|h| !h.is_empty()) => {
-                existing_host.clone().unwrap()
-            }
-            None => detect_host_ip().context(
-                "无法自动探测宿主机 IP，请显式传入 --host <平台容器可访问的宿主机IP或域名>",
-            )?,
+            None => match existing_host.as_deref().filter(|h| !h.is_empty()) {
+                Some(h) => h.to_string(),
+                None => detect_host_ip().context(
+                    "无法自动探测宿主机 IP，请显式传入 --host <平台容器可访问的宿主机IP或域名>",
+                )?,
+            },
         }
     } else {
         existing_host.clone().unwrap_or_default()

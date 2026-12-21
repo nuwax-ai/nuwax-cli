@@ -338,10 +338,10 @@ fn cert_san_entries(cert: &Path) -> Result<Option<Vec<String>>> {
             let part = part.trim();
             if let Some(v) = part.strip_prefix("DNS:") {
                 entries.push(format!("DNS:{}", v.trim().to_ascii_lowercase()));
-            } else if let Some(v) = part.strip_prefix("IP Address:") {
-                if let Ok(ip) = v.trim().parse::<std::net::IpAddr>() {
-                    entries.push(format!("IP:{ip}"));
-                }
+            } else if let Some(v) = part.strip_prefix("IP Address:")
+                && let Ok(ip) = v.trim().parse::<std::net::IpAddr>()
+            {
+                entries.push(format!("IP:{ip}"));
             }
         }
     }
@@ -865,10 +865,9 @@ fn resolve_install_ingress(
             acme_dns_service_url = Some(service_url);
         }
     } else if has_cert_args {
-        let (c, k) = (
-            opts.tls_cert.as_ref().expect("checked"),
-            opts.tls_key.as_ref().expect("checked"),
-        );
+        let (Some(c), Some(k)) = (opts.tls_cert.as_ref(), opts.tls_key.as_ref()) else {
+            bail!("--tls-cert 与 --tls-key 必须同时提供");
+        };
         validate_tls_pair(c, k)?;
         if !cert_covers_domains(c, &cert_domains_list)? {
             bail!(
@@ -1345,7 +1344,6 @@ async fn install(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn install_staged(
     reg: &PkgRegistry,

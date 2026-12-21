@@ -255,8 +255,10 @@ pub fn check_data_integrity(data_dir: &Path) -> Result<DataCounts> {
         bail!("verdaccio 数据不完整: 缺少目录 {}", verd.display());
     }
 
-    let mut counts = DataCounts::default();
-    counts.npm_packages = count_npm_packages(&verd)?;
+    let mut counts = DataCounts {
+        npm_packages: count_npm_packages(&verd)?,
+        ..Default::default()
+    };
     if files_dir.is_dir() {
         counts.devpi_files = count_files(&files_dir)?;
         counts.devpi_wheels = count_npm_packages_like_wheels(&files_dir);
