@@ -11,14 +11,18 @@
 //! - `docker-compose.yml`：在 rcoder 服务 environment 列表中注入同样的 env
 
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::fs;
 use std::net::UdpSocket;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::docker_service::pkg_registry::PkgRegistry;
 
 const MARK_START: &str = "# >>> nuwax-cli packages-registry managed >>>";
 const MARK_END: &str = "# <<< nuwax-cli packages-registry managed <<<";
+/// Backup prefix written inside a managed block for values that were present before
+/// `env --apply` (e.g. the public default mirror variables). `env --remove` restores them.
+const ORIG_PREFIX: &str = "#@orig ";
 
 fn parse_env(content: &str) -> Vec<(String, String)> {
     content
@@ -63,6 +67,7 @@ fn detect_host_ip() -> Option<String> {
 
 /// 删除文档中的 managed 块（按 trim 后 marker 匹配，兼容不同缩进）
 fn remove_marked_blocks(content: &str) -> String {
+    let had_trailing_newline = content.ends_with('\n');
     let mut out = String::with_capacity(content.len());
     let mut skipping = false;
     for line in content.lines() {
@@ -80,6 +85,9 @@ fn remove_marked_blocks(content: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
+    if !had_trailing_newline && out.ends_with('\n') {
+        out.pop();
+    }
     out
 }
 
@@ -87,9 +95,111 @@ fn count_marked_blocks(content: &str) -> usize {
     content.lines().filter(|l| l.trim() == MARK_START).count()
 }
 
+fn leading_spaces(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Resolve a path relative to platform-dir unless already absolute.
+fn resolve_platform_path(platform_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        platform_dir.join(path)
+    }
+}
+
+fn resolve_rcoder_config(platform_dir: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        let path = resolve_platform_path(platform_dir, path);
+        if !path.is_file() {
+            bail!("rcoder 配置文件不存在: {}", path.display());
+        }
+        return Ok(path);
+    }
+    for rel in ["config/rcoder/config.yml", "rcoder/config.yml"] {
+        let path = platform_dir.join(rel);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    bail!(
+        "未找到 rcoder 配置文件（已尝试 {}；可用 --rcoder-config 指定）",
+        platform_dir.join("config/rcoder/config.yml").display()
+    )
+}
+
+fn resolve_compose_files(platform_dir: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    if !explicit.is_empty() {
+        let mut out = Vec::new();
+        for raw in explicit {
+            let path = resolve_platform_path(platform_dir, raw);
+            if !path.is_file() {
+                bail!("Compose 文件不存在: {}", path.display());
+            }
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        return Ok(out);
+    }
+    let candidates = [
+        "docker-compose.yml",
+        "docker-compose-test.yml",
+        "docker-compose-image-test.yml",
+    ];
+    let found: Vec<PathBuf> = candidates
+        .iter()
+        .map(|name| platform_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if found.is_empty() {
+        bail!(
+            "未找到 Compose 文件（已尝试 {}；可用 --compose-file 指定）",
+            candidates.join(" / ")
+        );
+    }
+    Ok(found)
+}
+
+/// Remove managed blocks, restoring any backed-up original lines (config/compose only).
+fn remove_marked_blocks_restore(content: &str) -> String {
+    let had_trailing_newline = content.ends_with('\n');
+    let mut out = String::with_capacity(content.len());
+    let mut skipping = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == MARK_START {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if trimmed == MARK_END {
+                skipping = false;
+                continue;
+            }
+            if let Some(pos) = line.find(ORIG_PREFIX) {
+                out.push_str(&line[pos + ORIG_PREFIX.len()..]);
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !had_trailing_newline && out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 fn write_marked_env(path: &Path, block_lines: &[String]) -> Result<()> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("读取平台配置失败: {}", path.display()))?;
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取平台配置失败: {}", path.display()));
+        }
+    };
     let cleaned = remove_marked_blocks(&content);
     let mut out = cleaned.trim_end().to_string();
     if !out.is_empty() {
@@ -106,7 +216,9 @@ fn write_marked_env(path: &Path, block_lines: &[String]) -> Result<()> {
     fs::write(path, out).with_context(|| format!("写入平台配置失败: {}", path.display()))
 }
 
-/// 在 config.yml 的每个 `environment:` 映射下注入 managed 块
+/// 在 config.yml 的每个 `environment:` 映射下注入 managed 块。
+/// 如果原有同名 key（例如默认公网镜像示例值），会备份进 managed 块并替换，避免 YAML 重复 key；
+/// `remove_only` 时移除 managed 块并恢复被替换的原值。
 fn patch_rcoder_config(
     path: &Path,
     env_lines: &[(&str, String)],
@@ -114,31 +226,82 @@ fn patch_rcoder_config(
 ) -> Result<usize> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("读取 rcoder 配置失败: {}", path.display()))?;
-    let cleaned = remove_marked_blocks(&content);
     if remove_only {
-        fs::write(path, cleaned)
+        fs::write(path, remove_marked_blocks_restore(&content))
             .with_context(|| format!("写入 rcoder 配置失败: {}", path.display()))?;
         return Ok(0);
     }
-    let mut out = String::with_capacity(cleaned.len() + 1024);
+    let cleaned = remove_marked_blocks_restore(&content);
+    let managed_keys: HashSet<&str> = env_lines.iter().map(|(k, _)| *k).collect();
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let had_trailing_newline = cleaned.ends_with('\n');
+    let mut out = String::with_capacity(cleaned.len() + 2048);
     let mut count = 0usize;
-    for line in cleaned.lines() {
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        let leading = leading_spaces(line);
         out.push_str(line);
         out.push('\n');
-        let trimmed = line.trim();
-        let leading = line.len() - line.trim_start().len();
         if trimmed == "environment:" && leading >= 4 {
             let child_indent = " ".repeat(leading + 2);
-            let marker_indent = " ".repeat(leading + 2);
-            out.push_str(&format!("{marker_indent}{MARK_START}\n"));
+            let mut next = idx + 1;
+            let mut block = Vec::new();
+            while next < lines.len() {
+                let l = lines[next];
+                if !l.trim().is_empty() && leading_spaces(l) <= leading {
+                    break;
+                }
+                block.push(l);
+                next += 1;
+            }
+            let mut backups = Vec::new();
+            let mut kept = Vec::new();
+            let mut pending_comments: Vec<&str> = Vec::new();
+            for l in block {
+                let t = l.trim();
+                if t.starts_with('#') {
+                    pending_comments.push(l);
+                    continue;
+                }
+                let mut matched = false;
+                if !t.is_empty()
+                    && !t.starts_with('-')
+                    && leading_spaces(l) > leading
+                    && let Some((key, _)) = t.split_once(':')
+                    && managed_keys.contains(key.trim())
+                {
+                    backups.append(&mut pending_comments);
+                    backups.push(l);
+                    matched = true;
+                }
+                if matched {
+                    continue;
+                }
+                kept.append(&mut pending_comments);
+                kept.push(l);
+            }
+            kept.extend(pending_comments);
+            out.push_str(&format!("{child_indent}{MARK_START}\n"));
+            for backup in backups {
+                out.push_str(&format!("{child_indent}{ORIG_PREFIX}{backup}\n"));
+            }
             for (k, v) in env_lines {
                 // JSON quote 是合法 YAML 双引号 scalar，避免值中的特殊字符破坏 YAML
                 let quoted = serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"));
                 out.push_str(&format!("{child_indent}{k}: {quoted}\n"));
             }
-            out.push_str(&format!("{marker_indent}{MARK_END}\n"));
+            out.push_str(&format!("{child_indent}{MARK_END}\n"));
+            for l in kept {
+                out.push_str(l);
+                out.push('\n');
+            }
             count += 1;
+            idx = next;
+            continue;
         }
+        idx += 1;
     }
     if count == 0 {
         bail!(
@@ -146,11 +309,16 @@ fn patch_rcoder_config(
             path.display()
         );
     }
+    if !had_trailing_newline && out.ends_with('\n') {
+        out.pop();
+    }
     fs::write(path, out).with_context(|| format!("写入 rcoder 配置失败: {}", path.display()))?;
     Ok(count)
 }
 
-/// 在 docker-compose.yml 的 rcoder 服务 environment 列表下注入 managed 块
+/// 在 Compose 的 rcoder 服务 environment 列表下注入 managed 块。
+/// 如果原有同名 `- KEY=VALUE` 项（例如默认公网镜像示例值），会备份进 managed 块并替换，
+/// 避免重复条目覆盖注入值；`remove_only` 时移除 managed 块并恢复被替换的原项。
 fn patch_platform_compose(
     path: &Path,
     env_lines: &[(&str, String)],
@@ -158,12 +326,12 @@ fn patch_platform_compose(
 ) -> Result<usize> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("读取平台 compose 失败: {}", path.display()))?;
-    let cleaned = remove_marked_blocks(&content);
     if remove_only {
-        fs::write(path, cleaned)
+        fs::write(path, remove_marked_blocks_restore(&content))
             .with_context(|| format!("写入平台 compose 失败: {}", path.display()))?;
         return Ok(0);
     }
+    let cleaned = remove_marked_blocks_restore(&content);
     let lines: Vec<&str> = cleaned.lines().collect();
     let rcoder_idx = lines
         .iter()
@@ -186,21 +354,72 @@ fn patch_platform_compose(
             path.display()
         )
     })?;
-    let mut out = String::with_capacity(cleaned.len() + 1024);
-    for (idx, line) in lines.iter().enumerate() {
+    let managed_keys: HashSet<&str> = env_lines.iter().map(|(k, _)| *k).collect();
+    let mut next = env_idx + 1;
+    let mut block = Vec::new();
+    while next < lines.len() {
+        let l = lines[next];
+        if !l.trim().is_empty() && leading_spaces(l) <= 4 {
+            break;
+        }
+        block.push(l);
+        next += 1;
+    }
+    let mut backups = Vec::new();
+    let mut kept = Vec::new();
+    let mut pending_comments: Vec<&str> = Vec::new();
+    for l in block {
+        let t = l.trim();
+        if t.starts_with('#') {
+            pending_comments.push(l);
+            continue;
+        }
+        let mut matched = false;
+        if let Some(rest) = t.strip_prefix("- ")
+            && let Some((key, _)) = rest.split_once('=')
+            && managed_keys.contains(key.trim())
+        {
+            backups.append(&mut pending_comments);
+            backups.push(l);
+            matched = true;
+        }
+        if matched {
+            continue;
+        }
+        kept.append(&mut pending_comments);
+        kept.push(l);
+    }
+    kept.extend(pending_comments);
+    for (k, v) in env_lines {
+        if v.contains('\n') || v.contains(' ') {
+            // compose 列表值含空格/换行需引号；私服地址不应出现，防御性拒绝
+            bail!("env 值包含空格或换行，拒绝写入 compose: {k}");
+        }
+    }
+    let had_trailing_newline = cleaned.ends_with('\n');
+    let mut out = String::with_capacity(cleaned.len() + 2048);
+    for line in &lines[..=env_idx] {
         out.push_str(line);
         out.push('\n');
-        if idx == env_idx {
-            out.push_str(&format!("      {MARK_START}\n"));
-            for (k, v) in env_lines {
-                if v.contains('\n') || v.contains(' ') {
-                    // compose 列表值含空格/换行需引号；私服地址不应出现，防御性拒绝
-                    bail!("env 值包含空格或换行，拒绝写入 compose: {k}");
-                }
-                out.push_str(&format!("      - {k}={v}\n"));
-            }
-            out.push_str(&format!("      {MARK_END}\n"));
-        }
+    }
+    out.push_str(&format!("      {MARK_START}\n"));
+    for backup in backups {
+        out.push_str(&format!("      {ORIG_PREFIX}{backup}\n"));
+    }
+    for (k, v) in env_lines {
+        out.push_str(&format!("      - {k}={v}\n"));
+    }
+    out.push_str(&format!("      {MARK_END}\n"));
+    for l in kept {
+        out.push_str(l);
+        out.push('\n');
+    }
+    for line in &lines[next..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !had_trailing_newline && out.ends_with('\n') {
+        out.pop();
     }
     fs::write(path, out).with_context(|| format!("写入平台 compose 失败: {}", path.display()))?;
     Ok(1)
@@ -314,6 +533,8 @@ pub fn run_env(
     npm_url_arg: Option<&str>,
     pypi_url_arg: Option<&str>,
     ca_cert_path: Option<&str>,
+    compose_file_args: &[PathBuf],
+    rcoder_config_arg: Option<&Path>,
 ) -> Result<()> {
     if [apply, remove, status].iter().filter(|x| **x).count() > 1 {
         bail!("--apply / --remove / --status 只能选一个");
@@ -323,27 +544,24 @@ pub fn run_env(
     let _ = status; // 默认（或显式 --status）展示状态
 
     let platform_dir = platform_dir.to_path_buf();
+    if !platform_dir.is_dir() {
+        bail!("平台部署目录不存在: {}", platform_dir.display());
+    }
     let env_path = platform_dir.join(".env");
-    let rcoder_cfg = platform_dir
-        .join("config")
-        .join("rcoder")
-        .join("config.yml");
-    let compose_path = platform_dir.join("docker-compose.yml");
+    let rcoder_cfg = resolve_rcoder_config(&platform_dir, rcoder_config_arg)?;
+    let compose_paths = resolve_compose_files(&platform_dir, compose_file_args)?;
 
     if do_remove {
-        for p in [&rcoder_cfg, &compose_path, &env_path] {
-            if !p.is_file() {
-                continue;
-            }
-            if p == &env_path {
-                let content = fs::read_to_string(p)?;
-                fs::write(p, remove_marked_blocks(&content))?;
-            } else if p == &rcoder_cfg {
-                patch_rcoder_config(p, &[], true)?;
-            } else {
-                patch_platform_compose(p, &[], true)?;
-            }
-            println!("已移除包私服接入配置: {}", p.display());
+        if env_path.is_file() {
+            let content = fs::read_to_string(&env_path)?;
+            fs::write(&env_path, remove_marked_blocks(&content))?;
+            println!("已移除包私服接入配置: {}", env_path.display());
+        }
+        patch_rcoder_config(&rcoder_cfg, &[], true)?;
+        println!("已移除包私服接入配置: {}", rcoder_cfg.display());
+        for compose_path in &compose_paths {
+            patch_platform_compose(compose_path, &[], true)?;
+            println!("已移除包私服接入配置: {}", compose_path.display());
         }
         println!("请重启 rcoder 容器使配置生效（或执行 nuwax-cli docker-service restart）");
         return Ok(());
@@ -375,14 +593,28 @@ pub fn run_env(
         let cfg_blocks = fs::read_to_string(&rcoder_cfg)
             .map(|s| count_marked_blocks(&s))
             .unwrap_or(0);
-        let compose_blocks = fs::read_to_string(&compose_path)
-            .map(|s| count_marked_blocks(&s))
-            .unwrap_or(0);
+        let compose_blocks: usize = compose_paths
+            .iter()
+            .map(|p| {
+                fs::read_to_string(p)
+                    .map(|s| count_marked_blocks(&s))
+                    .unwrap_or(0)
+            })
+            .sum();
         println!(
             "包私服平台接入状态 (platform-dir={}):",
             platform_dir.display()
         );
         println!("  私服模式: {mode}  npm端口: {npm_port}  PyPI端口: {pypi_port}");
+        println!("  rcoder 配置: {}", rcoder_cfg.display());
+        println!(
+            "  Compose 文件: {}",
+            compose_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         if stored_host.is_empty() && env_value(&env_path, "PACKAGES_REGISTRY_NPM_URL").is_none() {
             println!("  平台接入: 未接入（执行 nuwax-cli pkg-registry env --apply）");
         } else {
@@ -407,21 +639,13 @@ pub fn run_env(
             {
                 println!("  CA 证书: {ca}");
             }
-            println!("  rcoder config.yml 注入块: {cfg_blocks}（期望 >=3）");
-            println!("  docker-compose.yml rcoder 注入块: {compose_blocks}（期望 1）");
+            println!("  rcoder config.yml 注入块: {cfg_blocks}");
+            println!("  Compose rcoder 注入块: {compose_blocks}");
         }
         return Ok(());
     }
 
     // apply
-    if !env_path.is_file() || !rcoder_cfg.is_file() || !compose_path.is_file() {
-        bail!(
-            "平台部署目录不完整: 需要 {}、{}、{} 都存在（可用 --platform-dir 指定）",
-            env_path.display(),
-            rcoder_cfg.display(),
-            compose_path.display()
-        );
-    }
     let existing_host = env_value(&env_path, "PACKAGES_REGISTRY_HOST");
     let legacy_host_needed = host.is_some() || npm_url_arg.is_none() || pypi_url_arg.is_none();
     let host = if legacy_host_needed {
@@ -480,19 +704,30 @@ pub fn run_env(
     }
     write_marked_env(&env_path, &env_block)?;
     let cfg_blocks = patch_rcoder_config(&rcoder_cfg, &env_lines, false)?;
-    let compose_blocks = patch_platform_compose(&compose_path, &env_lines, false)?;
+    let mut compose_blocks = 0usize;
+    for compose_path in &compose_paths {
+        compose_blocks += patch_platform_compose(compose_path, &env_lines, false)?;
+    }
 
     println!("✅ 已把包私服接入平台配置:");
     println!("  platform-dir: {}", platform_dir.display());
+    println!("  rcoder 配置: {} ({cfg_blocks} 处)", rcoder_cfg.display());
+    println!(
+        "  Compose 文件: {} ({compose_blocks} 处)",
+        compose_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!("  模式: {mode}  访问地址: {npm_url} (npm) / {pypi_url} (PyPI)");
     if let Some(ca) = ca_cert_path.filter(|s| !s.trim().is_empty()) {
         println!("  CA 证书路径（平台/沙箱容器内）: {}", ca.trim());
     }
     println!(
-        "  已更新文件: {}/.env, {}/config/rcoder/config.yml ({cfg_blocks} 处), {}/docker-compose.yml ({compose_blocks} 处)",
-        platform_dir.display(),
-        platform_dir.display(),
-        platform_dir.display()
+        "  已更新文件: {} (env/配置), {}",
+        env_path.display(),
+        rcoder_cfg.display()
     );
     println!(
         "  下一步请重启 rcoder 使配置生效: cd {} && docker compose up -d rcoder",
@@ -630,5 +865,80 @@ mod tests {
             "docker_config:\n  services:\n    a:\n      environment:\n        A: \"1\"\n    b:\n      environment:\n        B: \"2\"\n"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn patch_rcoder_config_replaces_existing_defaults_and_restores() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-env-cfg2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.join("config.yml");
+        let original = "docker_config:\n  services:\n    a:\n      environment:\n        npm_config_registry: \"https://registry.npmmirror.com\"\n        PIP_INDEX_URL: \"https://mirrors.cloud.tencent.com/pypi/simple\"\n        A: \"1\"\n";
+        fs::write(&cfg, original).unwrap();
+        let env = build_env_lines("10.0.0.5", "online", 4873, 3141);
+        let n = patch_rcoder_config(&cfg, &env, false).unwrap();
+        assert_eq!(n, 1);
+        let out = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(
+            out.lines()
+                .filter(|l| !l.trim_start().starts_with('#') && l.contains("npm_config_registry"))
+                .count(),
+            1
+        );
+        assert!(out.contains("http://10.0.0.5:4873"));
+        assert!(out.contains(ORIG_PREFIX));
+        patch_rcoder_config(&cfg, &[], true).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn patch_platform_compose_replaces_existing_defaults_and_restores() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-env-compose-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let compose = tmp.join("docker-compose.yml");
+        let original = "services:\n  rcoder:\n    image: rcoder:latest\n    environment:\n      - npm_config_registry=https://registry.npmmirror.com\n      - TZ=Asia/Shanghai\n    volumes:\n      - ./x:/y\n";
+        fs::write(&compose, original).unwrap();
+        let env = build_env_lines("10.0.0.5", "online", 4873, 3141);
+        let n = patch_platform_compose(&compose, &env, false).unwrap();
+        assert_eq!(n, 1);
+        let out = fs::read_to_string(&compose).unwrap();
+        assert_eq!(
+            out.lines()
+                .filter(|l| !l.trim_start().starts_with('#') && l.contains("npm_config_registry"))
+                .count(),
+            1
+        );
+        assert!(out.contains("      - npm_config_registry=http://10.0.0.5:4873"));
+        patch_platform_compose(&compose, &[], true).unwrap();
+        assert_eq!(fs::read_to_string(&compose).unwrap(), original);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_platform_paths_supports_test_and_rcoder_variants() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-env-paths-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("config/rcoder")).unwrap();
+        fs::write(tmp.join("config/rcoder/config.yml"), "x: 1\n").unwrap();
+        fs::write(tmp.join("docker-compose.yml"), "services: {}\n").unwrap();
+        fs::write(tmp.join("docker-compose-test.yml"), "services: {}\n").unwrap();
+        assert_eq!(
+            resolve_rcoder_config(&tmp, None).unwrap(),
+            tmp.join("config/rcoder/config.yml")
+        );
+        let composes = resolve_compose_files(&tmp, &[]).unwrap();
+        assert_eq!(composes.len(), 2);
+        assert!(composes.contains(&tmp.join("docker-compose.yml")));
+        assert!(composes.contains(&tmp.join("docker-compose-test.yml")));
+
+        let tmp2 = std::env::temp_dir().join(format!("pkgreg-env-paths2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp2.join("rcoder")).unwrap();
+        fs::write(tmp2.join("rcoder/config.yml"), "x: 1\n").unwrap();
+        fs::write(tmp2.join("docker-compose.yml"), "services: {}\n").unwrap();
+        assert_eq!(
+            resolve_rcoder_config(&tmp2, None).unwrap(),
+            tmp2.join("rcoder/config.yml")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp2);
     }
 }

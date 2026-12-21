@@ -108,6 +108,8 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             npm_url,
             pypi_url,
             ca_cert_path,
+            compose_files,
+            rcoder_config,
         } => run_env(
             apply,
             remove,
@@ -117,6 +119,8 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
             npm_url.as_deref(),
             pypi_url.as_deref(),
             ca_cert_path.as_deref(),
+            &compose_files,
+            rcoder_config.as_deref(),
         ),
     }
 }

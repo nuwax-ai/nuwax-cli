@@ -364,6 +364,14 @@ pub enum PkgRegistryCommand {
         /// CA bundle path inside platform/sandbox containers (e.g. /etc/ssl/certs/nuwax-corp-ca.pem)
         #[arg(long)]
         ca_cert_path: Option<String>,
+        /// Compose file(s) to patch (relative to --platform-dir or absolute); repeatable.
+        /// Default: auto-detect docker-compose.yml / docker-compose-test.yml / docker-compose-image-test.yml
+        #[arg(long = "compose-file")]
+        compose_files: Vec<PathBuf>,
+        /// rcoder config.yml path (relative to --platform-dir or absolute).
+        /// Default: auto-detect config/rcoder/config.yml or rcoder/config.yml
+        #[arg(long)]
+        rcoder_config: Option<PathBuf>,
     },
 }
 
