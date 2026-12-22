@@ -497,7 +497,7 @@ fn build_env_lines_for(
     }
     lines.extend([
         ("PIP_RETRIES", pip_retries.to_string()),
-        ("PIP_TIMEOUT", pip_timeout.to_string()),
+        ("PIP_DEFAULT_TIMEOUT", pip_timeout.to_string()),
         ("UV_INDEX_URL", pypi_url.to_string()),
         ("UV_DEFAULT_INDEX", pypi_url.to_string()),
         ("UV_HTTP_TIMEOUT", uv_timeout.to_string()),
@@ -754,6 +754,7 @@ mod tests {
         assert_eq!(names.len(), 11);
         assert!(names.contains(&"npm_config_registry"));
         assert!(names.contains(&"BUN_CONFIG_REGISTRY"));
+        assert!(names.contains(&"PIP_DEFAULT_TIMEOUT"));
         assert!(names.contains(&"UV_HTTP_TIMEOUT"));
         let lines_on = build_env_lines("h", "online", 4873, 3141);
         let map: std::collections::HashMap<_, _> = lines_on.into_iter().collect();
@@ -761,6 +762,21 @@ mod tests {
             map.get("npm_config_fetch_timeout").map(String::as_str),
             Some("120000")
         );
+        // pip 只识别 PIP_DEFAULT_TIMEOUT（PIP_TIMEOUT 会被静默忽略）；
+        // 在线值须不小于 devpi 回源超时，且旧键名不得回流。
+        assert_eq!(
+            map.get("PIP_DEFAULT_TIMEOUT").map(String::as_str),
+            Some("180")
+        );
+        assert_eq!(map.get("PIP_RETRIES").map(String::as_str), Some("1"));
+        assert_eq!(map.get("UV_HTTP_TIMEOUT").map(String::as_str), Some("180"));
+        assert!(!map.contains_key("PIP_TIMEOUT"));
+        let map_off: std::collections::HashMap<_, _> = lines.into_iter().collect();
+        assert_eq!(
+            map_off.get("PIP_DEFAULT_TIMEOUT").map(String::as_str),
+            Some("15")
+        );
+        assert!(!map_off.contains_key("PIP_TIMEOUT"));
     }
 
     #[test]
