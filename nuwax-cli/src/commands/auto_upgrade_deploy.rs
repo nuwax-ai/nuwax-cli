@@ -1796,9 +1796,11 @@ pub async fn check_and_install_nuwax_cli_update_early() -> Result<()> {
         .await
         {
             Ok(_) => {
-                info!(
-                    "✅ nuwax-cli updated successfully! The program will restart to use the new version"
-                );
+                // 当前进程仍是旧版本代码，无法就地继续，只能退出后由用户重新执行命令。
+                // 「请重新运行」的提示只属于升级流程：通用的 install_release 不打印它，
+                // 以免单独执行 `check-update install` 时误导用户去触发一次平台升级。
+                info!("✅ nuwax-cli updated successfully!");
+                info!("{}", t!("check_update.rerun_command_hint"));
                 std::process::exit(0);
             }
             Err(e) => {

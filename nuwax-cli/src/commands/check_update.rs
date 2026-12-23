@@ -621,7 +621,12 @@ pub async fn should_install(target_version: Option<&str>, force: bool) -> Result
     Ok((current_version, target_version))
 }
 
-/// 下载并安装新版本
+/// 下载并安装新版本。
+///
+/// 只负责安装本身，不提示后续步骤：是否需要重新运行其它命令由调用方决定。
+/// 升级流程在自升级后会退出进程，由它自己提示用户重新执行命令
+/// （见 `auto_upgrade_deploy::check_and_install_nuwax_cli_update_early`）；单独执行
+/// `check-update install` 之后不需要再做任何事，不应出现「请重新运行升级命令」的提示。
 pub async fn install_release(url: &str, version: &str) -> Result<()> {
     let client = create_http_client()?;
 
@@ -756,7 +761,6 @@ pub async fn install_release(url: &str, version: &str) -> Result<()> {
         "🎉 Installation complete! Nuwax CLI has been updated to version {version}, run 'nuwax-cli --version' to verify",
         version = version
     );
-    info!("💡 Please run 'nuwax-cli auto-upgrade-deploy run' again to complete final deployment");
 
     Ok(())
 }
