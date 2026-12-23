@@ -23,6 +23,21 @@ const MARK_END: &str = "# <<< nuwax-cli packages-registry managed <<<";
 /// Backup prefix written inside a managed block for values that were present before
 /// `env --apply` (e.g. the public default mirror variables). `env --remove` restores them.
 const ORIG_PREFIX: &str = "#@orig ";
+/// 已被取代的键：旧版 CLI 注入过、或旧模板自带的包源变量，当前不再输出。
+///
+/// 匹配规则与托管键相同——原有行备份进 managed 块并注释掉（`env --remove` 时恢复）。
+/// 否则这些行会留在托管块外继续生效，或与托管块里的新键同时出现。
+/// - `PIP_TIMEOUT`：pip 不识别该变量，已由 `PIP_DEFAULT_TIMEOUT` 取代。
+const SUPERSEDED_KEYS: &[&str] = &["PIP_TIMEOUT"];
+
+/// environment 段内需要接管的原有行对应的键：本次要输出的托管键 + 已被取代的键。
+fn superseded_keys<'k>(env_lines: &[(&'k str, String)]) -> HashSet<&'k str> {
+    env_lines
+        .iter()
+        .map(|(k, _)| *k)
+        .chain(SUPERSEDED_KEYS.iter().copied())
+        .collect()
+}
 
 fn parse_env(content: &str) -> Vec<(String, String)> {
     content
@@ -217,7 +232,8 @@ fn write_marked_env(path: &Path, block_lines: &[String]) -> Result<()> {
 }
 
 /// 在 config.yml 的每个 `environment:` 映射下注入 managed 块。
-/// 如果原有同名 key（例如默认公网镜像示例值），会备份进 managed 块并替换，避免 YAML 重复 key；
+/// 如果原有同名 key（例如默认公网镜像示例值）或已被取代的 key（见 [`SUPERSEDED_KEYS`]），
+/// 会备份进 managed 块并替换，避免 YAML 重复 key 或旧键继续生效；
 /// `remove_only` 时移除 managed 块并恢复被替换的原值。
 fn patch_rcoder_config(
     path: &Path,
@@ -232,7 +248,7 @@ fn patch_rcoder_config(
         return Ok(0);
     }
     let cleaned = remove_marked_blocks_restore(&content);
-    let managed_keys: HashSet<&str> = env_lines.iter().map(|(k, _)| *k).collect();
+    let managed_keys = superseded_keys(env_lines);
     let lines: Vec<&str> = cleaned.lines().collect();
     let had_trailing_newline = cleaned.ends_with('\n');
     let mut out = String::with_capacity(cleaned.len() + 2048);
@@ -317,8 +333,9 @@ fn patch_rcoder_config(
 }
 
 /// 在 Compose 的 rcoder 服务 environment 列表下注入 managed 块。
-/// 如果原有同名 `- KEY=VALUE` 项（例如默认公网镜像示例值），会备份进 managed 块并替换，
-/// 避免重复条目覆盖注入值；`remove_only` 时移除 managed 块并恢复被替换的原项。
+/// 如果原有同名 `- KEY=VALUE` 项（例如默认公网镜像示例值）或已被取代的 key
+/// （见 [`SUPERSEDED_KEYS`]），会备份进 managed 块并替换，避免重复条目覆盖注入值
+/// 或旧键继续生效；`remove_only` 时移除 managed 块并恢复被替换的原项。
 fn patch_platform_compose(
     path: &Path,
     env_lines: &[(&str, String)],
@@ -354,7 +371,7 @@ fn patch_platform_compose(
             path.display()
         )
     })?;
-    let managed_keys: HashSet<&str> = env_lines.iter().map(|(k, _)| *k).collect();
+    let managed_keys = superseded_keys(env_lines);
     let mut next = env_idx + 1;
     let mut block = Vec::new();
     while next < lines.len() {
@@ -927,6 +944,99 @@ mod tests {
         assert!(out.contains("      - npm_config_registry=http://10.0.0.5:4873"));
         patch_platform_compose(&compose, &[], true).unwrap();
         assert_eq!(fs::read_to_string(&compose).unwrap(), original);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 未被注释、且以 `KEY:` 或 `KEY=`（列表项 `- KEY=` 亦可）开头的行。
+    fn active_lines_with_key<'a>(out: &'a str, key: &str) -> Vec<&'a str> {
+        out.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| {
+                let t = l.trim_start().trim_start_matches("- ").trim();
+                t.starts_with(key) && t[key.len()..].starts_with([':', '='])
+            })
+            .collect()
+    }
+
+    /// 托管块内以备份形式存在的行（`#@orig` + 原文）。
+    fn backed_up_lines_with<'a>(out: &'a str, needle: &str) -> Vec<&'a str> {
+        out.lines()
+            .filter(|l| l.contains(ORIG_PREFIX) && l.contains(needle))
+            .collect()
+    }
+
+    /// 按内容比较两段文本（`env --remove` 把恢复的原值放回 environment 段开头，
+    /// 位置与原来不同，但环境项没有顺序语义）。
+    fn sorted_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut v: Vec<&str> = lines.filter(|l| !l.trim_start().starts_with('#')).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn patch_rcoder_config_neutralises_legacy_pip_timeout() {
+        let tmp =
+            std::env::temp_dir().join(format!("pkgreg-env-legacy-cfg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.join("config.yml");
+        // 旧模板（如 0.0.147 包）自带的键：位于托管块之外
+        let original = "docker_config:\n  services:\n    a:\n      environment:\n        TZ: \"Asia/Shanghai\"\n        PIP_TIMEOUT: \"180\"\n        OTHER: \"x\"\n";
+        fs::write(&cfg, original).unwrap();
+        let env = build_env_lines("10.0.0.5", "online", 4873, 3141);
+        assert_eq!(patch_rcoder_config(&cfg, &env, false).unwrap(), 1);
+        let out = fs::read_to_string(&cfg).unwrap();
+        // 旧键不再生效，只作为备份留在托管块内；接管它的正是取而代之的新键
+        assert!(active_lines_with_key(&out, "PIP_TIMEOUT").is_empty());
+        assert_eq!(backed_up_lines_with(&out, "PIP_TIMEOUT: \"180\"").len(), 1);
+        assert_eq!(active_lines_with_key(&out, "PIP_DEFAULT_TIMEOUT").len(), 1);
+        // 无关键不受影响
+        assert_eq!(active_lines_with_key(&out, "TZ").len(), 1);
+        assert_eq!(active_lines_with_key(&out, "OTHER").len(), 1);
+        // 重复注入不叠加
+        assert_eq!(patch_rcoder_config(&cfg, &env, false).unwrap(), 1);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), out);
+        // 移除托管块后旧键作为原值恢复，其余内容不变
+        patch_rcoder_config(&cfg, &[], true).unwrap();
+        let after = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(count_marked_blocks(&after), 0);
+        assert_eq!(
+            active_lines_with_key(&after, "PIP_TIMEOUT"),
+            vec!["        PIP_TIMEOUT: \"180\""]
+        );
+        assert_eq!(sorted_lines(after.lines()), sorted_lines(original.lines()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn patch_platform_compose_neutralises_legacy_pip_timeout() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pkgreg-env-legacy-compose-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let compose = tmp.join("docker-compose.yml");
+        let original = "services:\n  rcoder:\n    image: rcoder:latest\n    environment:\n      - TZ=Asia/Shanghai\n      - PIP_TIMEOUT=180\n      - OTHER=x\n";
+        fs::write(&compose, original).unwrap();
+        let env = build_env_lines("10.0.0.5", "online", 4873, 3141);
+        assert_eq!(patch_platform_compose(&compose, &env, false).unwrap(), 1);
+        let out = fs::read_to_string(&compose).unwrap();
+        assert!(active_lines_with_key(&out, "PIP_TIMEOUT").is_empty());
+        assert_eq!(backed_up_lines_with(&out, "- PIP_TIMEOUT=180").len(), 1);
+        assert_eq!(active_lines_with_key(&out, "PIP_DEFAULT_TIMEOUT").len(), 1);
+        assert_eq!(active_lines_with_key(&out, "TZ").len(), 1);
+        assert_eq!(active_lines_with_key(&out, "OTHER").len(), 1);
+        // 重复注入不叠加
+        assert_eq!(patch_platform_compose(&compose, &env, false).unwrap(), 1);
+        assert_eq!(fs::read_to_string(&compose).unwrap(), out);
+        // 移除托管块后旧键作为原值恢复，其余内容不变
+        patch_platform_compose(&compose, &[], true).unwrap();
+        let after = fs::read_to_string(&compose).unwrap();
+        assert_eq!(count_marked_blocks(&after), 0);
+        assert_eq!(
+            active_lines_with_key(&after, "PIP_TIMEOUT"),
+            vec!["      - PIP_TIMEOUT=180"]
+        );
+        assert_eq!(sorted_lines(after.lines()), sorted_lines(original.lines()));
         let _ = fs::remove_dir_all(&tmp);
     }
 
