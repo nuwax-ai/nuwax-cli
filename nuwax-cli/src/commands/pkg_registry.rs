@@ -1250,6 +1250,16 @@ fn verify_bundle_file(bundle_path: &Path) -> Result<bundle::BundleManifest> {
     Ok(manifest)
 }
 
+/// 停服务之后替换数据失败时附带的说明：不做自动恢复，告诉用户现状和下一步。
+fn replace_failure_context(root: &Path) -> String {
+    format!(
+        "替换数据失败，私服当前处于停止状态。已移走的旧数据在 {} 下以 {} 开头的备份目录里，没有丢失。\n  \
+         排查原因后（通常是权限，需要 sudo）重新执行同一条命令即可完成",
+        root.display(),
+        consts::BACKUP_PREFIX,
+    )
+}
+
 /// 停止已在运行的旧服务（仅在 compose 与 .env.offline 都存在时才是完整安装）
 async fn stop_if_running(reg: &PkgRegistry) {
     if reg.compose_path().exists()
@@ -1280,6 +1290,19 @@ async fn install(
         bail!("无效的 --mode: {m}（可选 offline / online）");
     }
 
+    // 0. 零成本的检查放在最前面：已安装且未加 --force 时，不必先花几分钟校验数据包的 sha256
+    let reg = PkgRegistry::new()?;
+    if !force && reg.compose_path().is_file() && reg.env_path().is_file() {
+        bail!(
+            "包私服已安装（{}）。\n  升级请使用: nuwax-cli pkg-registry update --package <软件包>（或 update-data 更新数据）\n  重新安装请追加 --force（保留数据，覆盖配置/镜像）",
+            reg.root().display()
+        );
+    }
+    if data_path.is_some() && reg.data_dir().is_dir() {
+        // 带数据包重装要替换已有数据；必须在停服务之前发现权限问题
+        bundle::ensure_data_replaceable(&reg.data_dir())?;
+    }
+
     // 1. 先校验（不产生任何副作用）
     let manifest = verify_bundle_file(package_path)?;
     if manifest.is_data() {
@@ -1304,18 +1327,11 @@ async fn install(
     }
 
     // 2. 根目录 + 权限预检
-    let reg = PkgRegistry::new()?;
-    if !force && reg.compose_path().is_file() && reg.env_path().is_file() {
-        bail!(
-            "包私服已安装（{}）。\n  升级请使用: nuwax-cli pkg-registry update --package <软件包>（或 update-data 更新数据）\n  重新安装请追加 --force（保留数据，覆盖配置/镜像）",
-            reg.root().display()
-        );
-    }
     let root = reg.root().to_path_buf();
     fs::create_dir_all(&root).with_context(|| format!("创建私服目录失败: {}", root.display()))?;
     ensure_writable(&root)?;
     let data_dir = reg.data_dir();
-    if data_dir.exists() {
+    if data_dir.exists() && data_path.is_none() {
         ensure_writable(&data_dir)?;
     }
 
@@ -1402,7 +1418,9 @@ async fn install_staged(
     // 8. 数据目录：有数据包 → 合并私有包 + 替换内容；否则保留已有 / 新建空目录
     let data_dir = reg.data_dir();
     let backup = if let Some(sd) = &staged_data {
-        replace_data_with_staging(reg, sd).await?
+        replace_data_with_staging(reg, sd)
+            .await
+            .with_context(|| replace_failure_context(reg.root()))?
     } else {
         if !data_dir.exists() {
             // 先建好 bind mount 源目录及各自的数据子目录，避免 docker compose 以 root 身份创建；
@@ -1821,6 +1839,16 @@ async fn update_data(
     keep_backups: usize,
     allow_arch_mismatch: bool,
 ) -> Result<()> {
+    let reg = PkgRegistry::new()?;
+    reg.ensure_installed()?;
+    let data_dir = reg.data_dir();
+    if data_dir.exists() {
+        // 权限预检放在最前面（停服务与耗时的 sha256 校验之前）：私服容器以 root 身份写数据目录，
+        // 普通用户在 Linux 上移动不了这些内容。在这里失败并提示 sudo，不会影响正在运行的私服；
+        // 旧实现只检查 data/ 顶层，等到私服停掉之后才在备份旧数据时失败。
+        bundle::ensure_data_replaceable(&data_dir)?;
+    }
+
     let manifest = verify_bundle_file(bundle_path)?;
     if !manifest.is_data() {
         bail!(
@@ -1830,12 +1858,6 @@ async fn update_data(
     }
     check_bundle_arch(&manifest, allow_arch_mismatch)?;
 
-    let reg = PkgRegistry::new()?;
-    reg.ensure_installed()?;
-    let data_dir = reg.data_dir();
-    if data_dir.exists() {
-        ensure_writable(&data_dir)?;
-    }
     cleanup_stale_staging(reg.root());
 
     let staging = make_staging(&reg)?;
@@ -1863,7 +1885,11 @@ async fn update_data_staged(
 
     stop_if_running(reg).await;
     let data_dir = reg.data_dir();
-    let backup = replace_data_with_staging(reg, &staged_data).await?;
+    // 权限问题已在停服务之前预检过；走到这里再失败属于少见的 I/O 错误。
+    // 不做自动恢复：把现状（私服已停、旧数据在哪里）说清楚，重跑同一条命令即可完成替换。
+    let backup = replace_data_with_staging(reg, &staged_data)
+        .await
+        .with_context(|| replace_failure_context(reg.root()))?;
 
     let start_result = match reg.up().await {
         Ok(()) => reg.wait_healthy(180).await,
@@ -2457,6 +2483,14 @@ async fn verify(bundle_path: Option<&Path>) -> Result<()> {
 
 async fn uninstall(purge_data: bool) -> Result<()> {
     let reg = PkgRegistry::new()?;
+    if purge_data {
+        let data = reg.data_dir();
+        // 先确认数据删得掉，再动容器。否则普通用户会得到「容器已删、数据还在」的半成品状态：
+        // 私服运行后数据目录里有容器以 root 写出的内容，删除它们需要 sudo。
+        if data.exists() {
+            bundle::ensure_tree_removable(&data)?;
+        }
+    }
     if reg.compose_path().is_file()
         && reg.env_path().is_file()
         && let Err(e) = reg.down().await
@@ -2466,9 +2500,12 @@ async fn uninstall(purge_data: bool) -> Result<()> {
     if purge_data {
         let data = reg.data_dir();
         if data.exists() {
-            ensure_writable(&data)?;
-            fs::remove_dir_all(&data)
-                .with_context(|| format!("删除数据目录失败: {}", data.display()))?;
+            fs::remove_dir_all(&data).with_context(|| {
+                format!(
+                    "删除数据目录失败: {}（容器已停止并移除；数据目录里的内容需要 root 权限才能删除时，请使用 sudo 重跑）",
+                    data.display()
+                )
+            })?;
             println!("已删除数据目录 {}", data.display());
         }
     }

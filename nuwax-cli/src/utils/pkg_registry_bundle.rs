@@ -383,6 +383,113 @@ pub fn restore_dir_children(target: &Path, backup: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 权限预检用的探测文件名前缀。带进程号，避免与残留的探测文件混淆。
+const WRITE_PROBE_PREFIX: &str = ".pkg-registry-probe-";
+/// 权限不足时最多列出的目录个数（够用户定位问题即可）。
+const MAX_DENIED_REPORT: usize = 8;
+
+/// 目录对当前进程是否可写：在其中创建并立即删除一个探测文件。
+///
+/// 按进程的真实身份判断（root 恒为可写），ACL 等 mode 位看不出来的限制也能覆盖到。
+fn probe_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!("{WRITE_PROBE_PREFIX}{}", std::process::id()));
+    for attempt in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                return true;
+            }
+            // 同名残留（上次运行异常退出留下的）：清掉后再试一次
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                let _ = fs::remove_file(&probe);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// 递归收集不可写的目录。`depth` 是还要向下检查的层数：
+/// 父目录不可写时里面的内容本来就无法移动或删除，不再深入。
+fn collect_unwritable_dirs(dir: &Path, depth: usize, denied: &mut Vec<PathBuf>) {
+    if denied.len() >= MAX_DENIED_REPORT {
+        return;
+    }
+    if !probe_dir_writable(dir) {
+        denied.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // 符号链接不是我们要移动/删除的目录本身，跳过
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        collect_unwritable_dirs(&entry.path(), depth - 1, denied);
+        if denied.len() >= MAX_DENIED_REPORT {
+            return;
+        }
+    }
+}
+
+fn permission_denied_error(action: &str, denied: &[PathBuf]) -> anyhow::Error {
+    let mut msg =
+        format!("无权限{action}：以下目录对当前用户不可写（由私服容器以 root 身份写出）\n");
+    for p in denied {
+        msg.push_str(&format!("  {}\n", p.display()));
+    }
+    if denied.len() >= MAX_DENIED_REPORT {
+        msg.push_str("  ……（仅列出前几项）\n");
+    }
+    msg.push_str(
+        "  请改用: sudo nuwax-cli pkg-registry <子命令> ...\n  \
+         （本命令不会自动提权。权限预检在停止服务之前完成：私服未被停止，数据未改动）",
+    );
+    anyhow::anyhow!(msg)
+}
+
+/// 替换数据之前的权限预检（`update-data`、带数据包的 `install --force`）。
+///
+/// 替换要把 `data/<子目录>` 的子项移进备份目录、再把新数据移进来。移动目录到另一个父目录时，
+/// 目录本身也必须可写（内核要更新它的 `..`），而 `data/devpi/+files` 这类目录常常是容器以
+/// root 创建的。所以检查范围是 `data`、它的一层子目录和两层子目录。必须在**停止服务之前**调用：
+/// 否则普通用户会在私服停掉之后才失败，留下「服务已停、数据没换成」的半成品状态。
+pub fn ensure_data_replaceable(data_dir: &Path) -> Result<()> {
+    if !data_dir.is_dir() {
+        return Ok(());
+    }
+    let mut denied = Vec::new();
+    collect_unwritable_dirs(data_dir, 2, &mut denied);
+    if denied.is_empty() {
+        Ok(())
+    } else {
+        Err(permission_denied_error("替换数据", &denied))
+    }
+}
+
+/// 删除整个数据目录之前的权限预检（`uninstall --purge-data`）：逐层删除子项需要其中每个目录都可写。
+pub fn ensure_tree_removable(root: &Path) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut denied = Vec::new();
+    collect_unwritable_dirs(root, usize::MAX, &mut denied);
+    if denied.is_empty() {
+        Ok(())
+    } else {
+        Err(permission_denied_error("删除数据目录", &denied))
+    }
+}
+
 /// 递归复制目录（保留文件权限 —— `fs::copy` 在 unix 上会复制 mode）。
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("创建目录失败: {}", dst.display()))?;
@@ -812,6 +919,113 @@ mod tests {
         swap_dir_children(&target, &staged, &backup).unwrap();
         assert!(target.join("a.txt").is_file());
         assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"a");
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// 当前进程是否能无视目录权限（root 等）：此时「不可写」的用例无法构造，跳过
+    #[cfg(unix)]
+    fn can_bypass_dir_permissions() -> bool {
+        let dir = std::env::temp_dir().join(format!("prego-bypass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o555);
+        let bypass = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("p"))
+            .is_ok();
+        set_mode(&dir, 0o755);
+        let _ = fs::remove_dir_all(&dir);
+        bypass
+    }
+
+    fn probe_files_left(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".pkg-registry-probe-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// 所有目录都归当前用户时预检通过，且不留任何探测文件
+    #[test]
+    fn prechecks_pass_when_all_dirs_writable() {
+        let tmp = std::env::temp_dir().join("prego-precheck-ok");
+        let _ = fs::remove_dir_all(&tmp);
+        make_data(&tmp);
+        ensure_data_replaceable(&tmp).unwrap();
+        ensure_tree_removable(&tmp).unwrap();
+        assert_eq!(probe_files_left(&tmp), 0);
+        assert_eq!(probe_files_left(&tmp.join("devpi")), 0);
+        assert_eq!(probe_files_left(&tmp.join("devpi").join("+files")), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 数据目录还不存在（首次安装）时预检直接通过
+    #[test]
+    fn prechecks_pass_when_dir_missing() {
+        let tmp = std::env::temp_dir().join("prego-precheck-missing");
+        let _ = fs::remove_dir_all(&tmp);
+        ensure_data_replaceable(&tmp).unwrap();
+        ensure_tree_removable(&tmp).unwrap();
+    }
+
+    /// devpi 的 +files 由容器以 root 创建（这里用只读目录模拟）：替换数据之前就应报错并提示
+    /// 改用 sudo，而不是等私服停掉之后才失败
+    #[test]
+    #[cfg(unix)]
+    fn replaceable_reports_unwritable_child_dir_with_sudo_hint() {
+        if can_bypass_dir_permissions() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("prego-precheck-denied");
+        let _ = fs::remove_dir_all(&tmp);
+        make_data(&tmp);
+        let plus_files = tmp.join("devpi").join("+files");
+        set_mode(&plus_files, 0o555);
+        let err = ensure_data_replaceable(&tmp).unwrap_err().to_string();
+        set_mode(&plus_files, 0o755);
+        assert!(err.contains("+files"), "应指出不可写的目录: {err}");
+        assert!(err.contains("sudo"), "应提示改用 sudo: {err}");
+        assert!(
+            err.contains("私服未被停止"),
+            "应说明预检在停止服务之前完成: {err}"
+        );
+        assert_eq!(probe_files_left(&plus_files), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 替换数据只移动 data/<子目录> 的直接子项，更深的只读目录不算问题；
+    /// 删除整棵树则要求每一层都可写
+    #[test]
+    #[cfg(unix)]
+    fn removable_checks_whole_tree_while_replaceable_checks_two_levels() {
+        if can_bypass_dir_permissions() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("prego-precheck-deep");
+        let _ = fs::remove_dir_all(&tmp);
+        make_data(&tmp);
+        let deep = tmp.join("verdaccio").join("data").join("is-odd");
+        set_mode(&deep, 0o555);
+        ensure_data_replaceable(&tmp).unwrap();
+        let err = ensure_tree_removable(&tmp).unwrap_err().to_string();
+        set_mode(&deep, 0o755);
+        assert!(err.contains("is-odd"), "应指出深层不可写的目录: {err}");
+        assert!(err.contains("sudo"), "应提示改用 sudo: {err}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
