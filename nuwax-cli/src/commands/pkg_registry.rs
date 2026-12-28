@@ -26,6 +26,7 @@ use crate::cli::PkgRegistryCommand;
 use crate::commands::pkg_registry_env::run_env;
 use crate::docker_service::pkg_registry::PkgRegistry;
 use crate::utils::pkg_registry_bundle as bundle;
+use rust_i18n::t;
 
 /// 命令入口
 pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
@@ -128,12 +129,7 @@ pub async fn run_pkg_registry(cmd: PkgRegistryCommand) -> Result<()> {
 /// Windows 显式拒绝（§18.4 ⑥）
 #[cfg(windows)]
 fn ensure_supported_platform() -> Result<()> {
-    bail!(
-        "pkg-registry 暂不支持 Windows。\n  \
-         原因: Windows 无法保留文件权限（devpi 的 .nodeinfo 需要 0600），\n        \
-         会导致 devpi 启动失败且难以排查。\n  \
-         请在 macOS / Linux 上部署。"
-    )
+    bail!("{}", t!("pkg_registry.cmd.unsupported_platform"))
 }
 
 #[cfg(not(windows))]
@@ -158,12 +154,12 @@ fn ensure_writable(path: &Path) -> Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => bail!(
-            "无写权限: {path}\n  \
-             原因: 该目录可能由容器以 root 写出（{err}）。\n  \
-             请改用: sudo nuwax-cli pkg-registry <子命令> ...\n  \
-             （本命令不会自动提权）",
-            path = path.display(),
-            err = e
+            "{}",
+            t!(
+                "pkg_registry.cmd.not_writable",
+                path = path.display(),
+                err = e
+            )
         ),
     }
 }
@@ -196,12 +192,19 @@ fn check_bundle_arch(manifest: &bundle::BundleManifest, allow_mismatch: bool) ->
     let host = host_arch();
     if arch != host {
         if allow_mismatch {
-            warn!("bundle 架构 {arch} 与当前主机架构 {host} 不一致（已允许，仅建议调试使用）");
+            warn!(
+                "{}",
+                t!(
+                    "pkg_registry.cmd.arch_mismatch_warn",
+                    arch = arch,
+                    host = host
+                )
+            );
             return Ok(());
         }
         bail!(
-            "bundle 架构 {arch} 与当前主机架构 {host} 不一致；请使用对应架构的包，\
-             如确需跨架构调试请追加 --allow-arch-mismatch"
+            "{}",
+            t!("pkg_registry.cmd.arch_mismatch", arch = arch, host = host)
         );
     }
     Ok(())
@@ -268,17 +271,23 @@ fn parse_cert_domains(raw: &str) -> Result<Vec<String>> {
     for part in raw.split(',') {
         let domain = part.trim();
         if domain.is_empty() {
-            bail!("--cert-domains 不能包含空项: {raw}");
+            bail!(
+                "{}",
+                t!("pkg_registry.cmd.cert_domains_empty_item", raw = raw)
+            );
         }
         if !valid_cert_domain(domain) {
-            bail!("--cert-domains 域名非法: {domain}");
+            bail!(
+                "{}",
+                t!("pkg_registry.cmd.cert_domains_invalid", domain = domain)
+            );
         }
         if !domains.iter().any(|d| d == domain) {
             domains.push(domain.to_string());
         }
     }
     if domains.is_empty() {
-        bail!("--cert-domains 不能为空");
+        bail!("{}", t!("pkg_registry.cmd.cert_domains_required"));
     }
     Ok(domains)
 }
@@ -309,12 +318,20 @@ fn cert_san_entries(cert: &Path) -> Result<Option<Vec<String>>> {
         .arg(cert)
         .args(["-noout", "-text"])
         .output()
-        .with_context(|| format!("读取证书 SAN 失败: {}", cert.display()))?;
+        .with_context(|| {
+            t!(
+                "pkg_registry.cmd.read_cert_san_failed",
+                path = cert.display()
+            )
+        })?;
     if !output.status.success() {
         bail!(
-            "解析证书失败 {}: {}",
-            cert.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{}",
+            t!(
+                "pkg_registry.cmd.parse_cert_failed",
+                path = cert.display(),
+                error = String::from_utf8_lossy(&output.stderr).trim()
+            )
         );
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -380,14 +397,22 @@ type FileSnapshot = Vec<(PathBuf, Option<PathBuf>, Option<u32>)>;
 
 /// 备份指定文件（存在则复制到 backup_dir，不存在则记录 None），用于失败回滚
 fn snapshot_config_files(paths: &[PathBuf], backup_dir: &Path) -> Result<FileSnapshot> {
-    fs::create_dir_all(backup_dir)
-        .with_context(|| format!("创建回滚备份目录失败: {}", backup_dir.display()))?;
+    fs::create_dir_all(backup_dir).with_context(|| {
+        t!(
+            "pkg_registry.cmd.create_rollback_dir_failed",
+            path = backup_dir.display()
+        )
+    })?;
     let mut snap = Vec::with_capacity(paths.len());
     for (idx, path) in paths.iter().enumerate() {
         if path.is_file() {
             let backup = backup_dir.join(format!("{idx}"));
             fs::copy(path, &backup).with_context(|| {
-                format!("备份配置失败: {} -> {}", path.display(), backup.display())
+                t!(
+                    "pkg_registry.cmd.backup_config_failed",
+                    from = path.display(),
+                    to = backup.display()
+                )
             })?;
             #[cfg(unix)]
             let mode = {
@@ -415,7 +440,14 @@ fn restore_config_files(snap: &FileSnapshot) {
                     let _ = fs::create_dir_all(parent);
                 }
                 if let Err(e) = fs::copy(backup, target) {
-                    warn!("回滚文件失败 {}: {e:#}", target.display());
+                    warn!(
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.rollback_file_failed",
+                            path = target.display(),
+                            error = format!("{e:#}")
+                        )
+                    );
                     continue;
                 }
                 #[cfg(unix)]
@@ -456,11 +488,18 @@ fn image_tag(image: &str) -> Option<String> {
 /// 校验证书/私钥文件存在且可配对（有 openssl 时做公钥一致性校验）
 fn validate_tls_pair(cert: &Path, key: &Path) -> Result<()> {
     let cert_meta = fs::metadata(cert)
-        .with_context(|| format!("证书文件不存在或不可读: {}", cert.display()))?;
-    let key_meta =
-        fs::metadata(key).with_context(|| format!("私钥文件不存在或不可读: {}", key.display()))?;
+        .with_context(|| t!("pkg_registry.cmd.cert_not_readable", path = cert.display()))?;
+    let key_meta = fs::metadata(key)
+        .with_context(|| t!("pkg_registry.cmd.key_not_readable", path = key.display()))?;
     if cert_meta.len() == 0 || key_meta.len() == 0 {
-        bail!("证书或私钥文件为空: {} / {}", cert.display(), key.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.tls_file_empty",
+                cert = cert.display(),
+                key = key.display()
+            )
+        );
     }
     let openssl_ok = Command::new("openssl")
         .arg("version")
@@ -475,12 +514,15 @@ fn validate_tls_pair(cert: &Path, key: &Path) -> Result<()> {
         .arg(cert)
         .args(["-noout", "-pubkey"])
         .output()
-        .context("执行 openssl 校验证书失败")?;
+        .context(t!("pkg_registry.cmd.openssl_cert_failed"))?;
     if !cert_pub.status.success() {
         bail!(
-            "证书无法解析: {}\n{}",
-            cert.display(),
-            String::from_utf8_lossy(&cert_pub.stderr)
+            "{}",
+            t!(
+                "pkg_registry.cmd.cert_unparsable",
+                path = cert.display(),
+                error = String::from_utf8_lossy(&cert_pub.stderr)
+            )
         );
     }
     let key_pub = Command::new("openssl")
@@ -488,16 +530,26 @@ fn validate_tls_pair(cert: &Path, key: &Path) -> Result<()> {
         .arg(key)
         .arg("-pubout")
         .output()
-        .context("执行 openssl 校验私钥失败")?;
+        .context(t!("pkg_registry.cmd.openssl_key_failed"))?;
     if !key_pub.status.success() {
         bail!(
-            "私钥无法解析: {}\n{}",
-            key.display(),
-            String::from_utf8_lossy(&key_pub.stderr)
+            "{}",
+            t!(
+                "pkg_registry.cmd.key_unparsable",
+                path = key.display(),
+                error = String::from_utf8_lossy(&key_pub.stderr)
+            )
         );
     }
     if cert_pub.stdout.trim_ascii() != key_pub.stdout.trim_ascii() {
-        bail!("证书与私钥不匹配: {} / {}", cert.display(), key.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.tls_pair_mismatch",
+                cert = cert.display(),
+                key = key.display()
+            )
+        );
     }
     Ok(())
 }
@@ -514,11 +566,15 @@ fn run_openssl(args: &[&str], what: &str) -> Result<()> {
     let output = Command::new("openssl")
         .args(args)
         .output()
-        .with_context(|| format!("执行 openssl（{what}）失败"))?;
+        .with_context(|| t!("pkg_registry.cmd.openssl_run_failed", what = what))?;
     if !output.status.success() {
         bail!(
-            "openssl {what} 失败: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{}",
+            t!(
+                "pkg_registry.cmd.openssl_step_failed",
+                what = what,
+                error = String::from_utf8_lossy(&output.stderr).trim()
+            )
         );
     }
     Ok(())
@@ -528,10 +584,15 @@ fn run_openssl(args: &[&str], what: &str) -> Result<()> {
 /// ca.crt/ca.key、tls.crt/tls.key）。仅用于 --tls-mode auto。
 fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
     if !openssl_available() {
-        bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
+        bail!("{}", t!("pkg_registry.cmd.tls_auto_needs_openssl"));
     }
     let dir = root.join("certs");
-    fs::create_dir_all(&dir).with_context(|| format!("创建证书目录失败: {}", dir.display()))?;
+    fs::create_dir_all(&dir).with_context(|| {
+        t!(
+            "pkg_registry.cmd.create_certs_dir_failed",
+            path = dir.display()
+        )
+    })?;
     let tmp = root.join(format!(".tls-gen-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&tmp)?;
     let result: Result<()> = (|| {
@@ -540,7 +601,9 @@ fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
             &ca_cnf,
             "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=Nuwax Package Registry Root CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
         )?;
-        let cn = domains.first().context("内部错误：auto TLS 缺少证书域名")?;
+        let cn = domains
+            .first()
+            .context(t!("pkg_registry.cmd.internal_tls_missing_domains"))?;
         let san = domains
             .iter()
             .map(|d| {
@@ -585,7 +648,7 @@ fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
                 "-out",
                 ca_crt.to_str().unwrap_or_default(),
             ],
-            "生成根 CA",
+            &t!("pkg_registry.cmd.tls_step_root_ca"),
         )?;
         run_openssl(
             &[
@@ -600,7 +663,7 @@ fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
                 "-out",
                 tls_csr.to_str().unwrap_or_default(),
             ],
-            "生成服务器证书 CSR",
+            &t!("pkg_registry.cmd.tls_step_csr"),
         )?;
         run_openssl(
             &[
@@ -622,7 +685,7 @@ fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
                 "-extensions",
                 "v3_req",
             ],
-            "签发服务器证书",
+            &t!("pkg_registry.cmd.tls_step_sign"),
         )?;
         run_openssl(
             &[
@@ -631,7 +694,7 @@ fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
                 ca_crt.to_str().unwrap_or_default(),
                 tls_crt.to_str().unwrap_or_default(),
             ],
-            "校验证书链",
+            &t!("pkg_registry.cmd.tls_step_verify"),
         )?;
         validate_tls_pair(&tls_crt, &tls_key)?;
         fs::copy(&ca_crt, dir.join("ca.crt"))?;
@@ -658,7 +721,12 @@ fn generate_self_signed_tls(root: &Path, domains: &[String]) -> Result<()> {
 
 fn copy_cert_files(root: &Path, cert: &Path, key: &Path) -> Result<()> {
     let dir = root.join("certs");
-    fs::create_dir_all(&dir).with_context(|| format!("创建证书目录失败: {}", dir.display()))?;
+    fs::create_dir_all(&dir).with_context(|| {
+        t!(
+            "pkg_registry.cmd.create_certs_dir_failed",
+            path = dir.display()
+        )
+    })?;
     let dst_cert = dir.join("tls.crt");
     let dst_key = dir.join("tls.key");
     let same_file = |a: &Path, b: &Path| {
@@ -668,12 +736,21 @@ fn copy_cert_files(root: &Path, cert: &Path, key: &Path) -> Result<()> {
     };
     if !same_file(cert, &dst_cert) {
         fs::copy(cert, &dst_cert).with_context(|| {
-            format!("复制证书失败: {} -> {}", cert.display(), dst_cert.display())
+            t!(
+                "pkg_registry.cmd.copy_cert_failed",
+                from = cert.display(),
+                to = dst_cert.display()
+            )
         })?;
     }
     if !same_file(key, &dst_key) {
-        fs::copy(key, &dst_key)
-            .with_context(|| format!("复制私钥失败: {} -> {}", key.display(), dst_key.display()))?;
+        fs::copy(key, &dst_key).with_context(|| {
+            t!(
+                "pkg_registry.cmd.copy_key_failed",
+                from = key.display(),
+                to = dst_key.display()
+            )
+        })?;
     }
     #[cfg(unix)]
     {
@@ -697,7 +774,7 @@ fn resolve_install_ingress(
         .or_else(|| existing.get("REGISTRY_INGRESS").cloned())
         .unwrap_or_else(|| "none".to_string());
     if mode != "none" && mode != "pingap" {
-        bail!("无效 --ingress: {mode}（可选 none / pingap）");
+        bail!("{}", t!("pkg_registry.cmd.invalid_ingress", mode = mode));
     }
     if mode != "pingap" {
         return Ok(IngressPlan {
@@ -715,7 +792,7 @@ fn resolve_install_ingress(
                 .filter(|s| !s.is_empty())
                 .cloned()
         })
-        .context("--ingress pingap 需要 --npm-host（或已有 NPM_PUBLIC_HOST）")?;
+        .context(t!("pkg_registry.cmd.ingress_needs_npm_host"))?;
     let pypi_host = opts
         .pypi_host
         .clone()
@@ -726,24 +803,29 @@ fn resolve_install_ingress(
                 .filter(|s| !s.is_empty())
                 .cloned()
         })
-        .context("--ingress pingap 需要 --pypi-host（或已有 PYPI_PUBLIC_HOST）")?;
+        .context(t!("pkg_registry.cmd.ingress_needs_pypi_host"))?;
     let npm_host = npm_host.trim().to_string();
     let pypi_host = pypi_host.trim().to_string();
     if !valid_public_host(&npm_host) {
-        bail!("--npm-host 非法: {npm_host}");
+        bail!(
+            "{}",
+            t!("pkg_registry.cmd.invalid_npm_host", host = npm_host)
+        );
     }
     if !valid_public_host(&pypi_host) {
-        bail!("--pypi-host 非法: {pypi_host}");
+        bail!(
+            "{}",
+            t!("pkg_registry.cmd.invalid_pypi_host", host = pypi_host)
+        );
     }
     if npm_host == pypi_host {
-        bail!("--npm-host 与 --pypi-host 不能相同");
+        bail!("{}", t!("pkg_registry.cmd.hosts_must_differ"));
     }
-    let pingap_img = manifest_pingap_image(manifest).context(
-        "当前软件包不包含 Pingap 入口镜像；请使用新版 packages-registry 软件包（或重新打包）",
-    )?;
+    let pingap_img =
+        manifest_pingap_image(manifest).context(t!("pkg_registry.cmd.bundle_has_no_pingap"))?;
     let image_tag = image_tag(&pingap_img.image);
     if opts.tls_cert.is_some() != opts.tls_key.is_some() {
-        bail!("--tls-cert 与 --tls-key 必须同时提供");
+        bail!("{}", t!("pkg_registry.cmd.tls_pair_required"));
     }
     let has_cert_args = opts.tls_cert.is_some() && opts.tls_key.is_some();
     let requested_mode = opts
@@ -766,16 +848,16 @@ fn resolve_install_ingress(
         requested_mode.as_str(),
         "manual" | "auto" | "static" | "acme-http" | "acme-dns"
     ) {
-        bail!("--tls-mode 只能是 manual / auto / acme-http / acme-dns");
+        bail!("{}", t!("pkg_registry.cmd.invalid_tls_mode"));
     }
     let acme_http = requested_mode == "acme-http";
     let acme_dns = requested_mode == "acme-dns";
     let is_acme = acme_http || acme_dns;
     if is_acme && has_cert_args {
-        bail!("ACME 模式不能与 --tls-cert/--tls-key 同时使用");
+        bail!("{}", t!("pkg_registry.cmd.acme_with_cert"));
     }
     if !is_acme && has_cert_args && requested_mode == "auto" {
-        bail!("--tls-mode auto 不能与 --tls-cert/--tls-key 同时使用");
+        bail!("{}", t!("pkg_registry.cmd.auto_with_cert"));
     }
     let existing_cert = reg.root().join("certs").join("tls.crt");
     let existing_key = reg.root().join("certs").join("tls.key");
@@ -794,8 +876,11 @@ fn resolve_install_ingress(
     let cert_domains_list = parse_cert_domains(&cert_domains_raw)?;
     if acme_http && cert_domains_list.iter().any(|d| d.starts_with("*.")) {
         bail!(
-            "ACME HTTP-01 不支持通配符证书域名（{}）；请改用 --tls-mode acme-dns 或提供具体域名",
-            cert_domains_list.join(",")
+            "{}",
+            t!(
+                "pkg_registry.cmd.acme_http_wildcard",
+                domains = cert_domains_list.join(",")
+            )
         );
     }
     let http_port = match opts.http_port {
@@ -813,7 +898,7 @@ fn resolve_install_ingress(
     if let Some(p) = https_port
         && p == 0
     {
-        bail!("--https-port 不能为 0");
+        bail!("{}", t!("pkg_registry.cmd.https_port_zero"));
     }
     let pypi_public_url = match https_port {
         Some(p) if p != 443 => format!("https://{pypi_host}:{p}"),
@@ -835,16 +920,18 @@ fn resolve_install_ingress(
                         .filter(|s| !s.is_empty())
                         .cloned()
                 })
-                .context(
-                    "--tls-mode acme-dns 需要 --acme-dns-provider（ali/cf/huawei/tencent/webhook）",
-                )?;
+                .context(t!("pkg_registry.cmd.acme_dns_needs_provider"))?;
             let provider = provider.trim().to_string();
             if !matches!(
                 provider.as_str(),
                 "ali" | "cf" | "huawei" | "tencent" | "webhook"
             ) {
                 bail!(
-                    "--acme-dns-provider 不支持: {provider}（可选 ali/cf/huawei/tencent/webhook）"
+                    "{}",
+                    t!(
+                        "pkg_registry.cmd.unsupported_acme_provider",
+                        provider = provider
+                    )
                 );
             }
             let service_url = opts
@@ -857,37 +944,42 @@ fn resolve_install_ingress(
                         .filter(|s| !s.is_empty())
                         .cloned()
                 })
-                .context("--tls-mode acme-dns 需要 --acme-dns-service-url（含 DNS API 凭据）")?;
+                .context(t!("pkg_registry.cmd.acme_dns_needs_service_url"))?;
             let service_url = service_url.trim().to_string();
             if service_url
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control())
             {
-                bail!("--acme-dns-service-url 不能包含空白/换行");
+                bail!("{}", t!("pkg_registry.cmd.acme_service_url_whitespace"));
             }
             acme_dns_provider = Some(provider);
             acme_dns_service_url = Some(service_url);
         }
     } else if has_cert_args {
         let (Some(c), Some(k)) = (opts.tls_cert.as_ref(), opts.tls_key.as_ref()) else {
-            bail!("--tls-cert 与 --tls-key 必须同时提供");
+            bail!("{}", t!("pkg_registry.cmd.tls_pair_required"));
         };
         validate_tls_pair(c, k)?;
         if !cert_covers_domains(c, &cert_domains_list)? {
             bail!(
-                "--tls-cert 的 SAN 未覆盖证书域名（{}）；请更换证书或调整 --cert-domains",
-                cert_domains_list.join(",")
+                "{}",
+                t!(
+                    "pkg_registry.cmd.cert_san_not_covering",
+                    domains = cert_domains_list.join(",")
+                )
             );
         }
         tls_src = Some((c.clone(), k.clone()));
     } else if requested_mode == "manual" || requested_mode == "static" {
-        validate_tls_pair(&existing_cert, &existing_key).with_context(|| {
-            "--tls-mode manual 需要证书：请提供 --tls-cert/--tls-key 或预置 certs/tls.crt|tls.key"
-        })?;
+        validate_tls_pair(&existing_cert, &existing_key)
+            .with_context(|| t!("pkg_registry.cmd.manual_needs_cert"))?;
         if !cert_covers_domains(&existing_cert, &cert_domains_list)? {
             bail!(
-                "已有证书的 SAN 未覆盖证书域名（{}）；请提供新的证书或预置 certs/tls.crt|tls.key",
-                cert_domains_list.join(",")
+                "{}",
+                t!(
+                    "pkg_registry.cmd.existing_cert_san_not_covering",
+                    domains = cert_domains_list.join(",")
+                )
             );
         }
     } else {
@@ -896,26 +988,41 @@ fn resolve_install_ingress(
                 Ok(true) => false,
                 Ok(false) => {
                     warn!(
-                        "已有证书 SAN 未覆盖域名（{}），--tls-mode auto 将重新生成",
-                        cert_domains_list.join(",")
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.warn_cert_san_regenerate",
+                            domains = cert_domains_list.join(",")
+                        )
                     );
                     true
                 }
                 Err(e) => {
-                    warn!("无法检查已有证书 SAN（{e:#}），--tls-mode auto 将重新生成");
+                    warn!(
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.warn_cert_san_uncheckable",
+                            error = format!("{e:#}")
+                        )
+                    );
                     true
                 }
             },
             Err(e) => {
                 if existing_cert.exists() || existing_key.exists() {
-                    warn!("已有证书文件不可用，--tls-mode auto 将重新生成: {e:#}");
+                    warn!(
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.warn_existing_cert_unusable",
+                            error = format!("{e:#}")
+                        )
+                    );
                 }
                 true
             }
         };
         if need_generate {
             if !openssl_available() {
-                bail!("--tls-mode auto 需要本机 openssl（未找到可用的 openssl 命令）");
+                bail!("{}", t!("pkg_registry.cmd.tls_auto_needs_openssl"));
             }
             auto_generate_tls = true;
         }
@@ -979,7 +1086,12 @@ fn ensure_env_defaults(env_path: &Path, example_path: &Path) -> Result<()> {
         out.push('\n');
     }
     out.push_str(&missing);
-    fs::write(env_path, out).with_context(|| format!("补齐配置失败: {}", env_path.display()))?;
+    fs::write(env_path, out).with_context(|| {
+        t!(
+            "pkg_registry.cmd.complete_env_failed",
+            path = env_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -1002,8 +1114,12 @@ fn read_env_map(env_path: &Path) -> HashMap<String, String> {
 }
 
 fn set_env_values(env_path: &Path, updates: &[(String, String)]) -> Result<()> {
-    let content = fs::read_to_string(env_path)
-        .with_context(|| format!("读取配置失败: {}", env_path.display()))?;
+    let content = fs::read_to_string(env_path).with_context(|| {
+        t!(
+            "pkg_registry.cmd.read_env_failed",
+            path = env_path.display()
+        )
+    })?;
     let mut handled: HashMap<&str, &str> = updates
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1024,7 +1140,12 @@ fn set_env_values(env_path: &Path, updates: &[(String, String)]) -> Result<()> {
             out.push_str(&format!("{k}={v}\n"));
         }
     }
-    fs::write(env_path, out).with_context(|| format!("写入配置失败: {}", env_path.display()))?;
+    fs::write(env_path, out).with_context(|| {
+        t!(
+            "pkg_registry.cmd.write_env_failed",
+            path = env_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -1039,22 +1160,35 @@ fn restrict_file_permissions(_path: &Path) {}
 
 fn write_verdaccio_htpasswd(path: &Path, user: &str, password: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建 htpasswd 目录失败: {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            t!(
+                "pkg_registry.cmd.create_htpasswd_dir_failed",
+                path = parent.display()
+            )
+        })?;
     }
     let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)
-        .context("生成 Verdaccio htpasswd(bcrypt) 失败")?;
+        .context(t!("pkg_registry.cmd.hash_password_failed"))?;
     // 兼容 Apache/Node bcrypt：$2b$ 与 $2y$ 校验等价，沿用常见 $2y$ 前缀
     let hash = hash.replacen("$2b$", "$2y$", 1);
-    fs::write(path, format!("{user}:{hash}\n"))
-        .with_context(|| format!("写入 htpasswd 失败: {}", path.display()))?;
+    fs::write(path, format!("{user}:{hash}\n")).with_context(|| {
+        t!(
+            "pkg_registry.cmd.write_htpasswd_failed",
+            path = path.display()
+        )
+    })?;
     restrict_file_permissions(path);
     Ok(())
 }
 
 fn write_credentials_file(path: &Path, lines: &[(String, String)]) -> Result<()> {
     let body: String = lines.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    fs::write(path, body).with_context(|| format!("写入凭据文件失败: {}", path.display()))?;
+    fs::write(path, body).with_context(|| {
+        t!(
+            "pkg_registry.cmd.write_credentials_failed",
+            path = path.display()
+        )
+    })?;
     restrict_file_permissions(path);
     Ok(())
 }
@@ -1104,8 +1238,15 @@ fn cleanup_old_backups(root: &Path, keep: usize) -> Result<()> {
     let remove_count = backups.len() - keep;
     for (name, path) in backups.into_iter().take(remove_count) {
         match fs::remove_dir_all(&path) {
-            Ok(()) => println!("已清理旧数据备份: {name}"),
-            Err(e) => warn!("清理旧数据备份失败 {name}: {e:#}"),
+            Ok(()) => println!("{}", t!("pkg_registry.cmd.cleaned_old_backup", name = name)),
+            Err(e) => warn!(
+                "{}",
+                t!(
+                    "pkg_registry.cmd.clean_backup_failed",
+                    name = name,
+                    error = format!("{e:#}")
+                )
+            ),
         }
     }
     Ok(())
@@ -1119,16 +1260,24 @@ fn make_staging(reg: &PkgRegistry) -> Result<PathBuf> {
     if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
     }
-    fs::create_dir_all(&staging)
-        .with_context(|| format!("创建暂存目录失败: {}", staging.display()))?;
+    fs::create_dir_all(&staging).with_context(|| {
+        t!(
+            "pkg_registry.cmd.create_staging_failed",
+            path = staging.display()
+        )
+    })?;
     Ok(staging)
 }
 
 /// 首次安装时基于 .env.offline.example 生成 .env.offline：
 /// 自动填入随机 DEVPI_ROOT_PASSWORD，并收紧文件权限为 0600。
 fn write_env_from_example(example: &Path, env_path: &Path) -> Result<()> {
-    let content = fs::read_to_string(example)
-        .with_context(|| format!("读取配置模板失败: {}", example.display()))?;
+    let content = fs::read_to_string(example).with_context(|| {
+        t!(
+            "pkg_registry.cmd.read_env_example_failed",
+            path = example.display()
+        )
+    })?;
     let pw = uuid::Uuid::new_v4().simple().to_string();
     let mut out = String::new();
     let mut saw = false;
@@ -1144,7 +1293,12 @@ fn write_env_from_example(example: &Path, env_path: &Path) -> Result<()> {
     if !saw {
         out.push_str(&format!("DEVPI_ROOT_PASSWORD={pw}\n"));
     }
-    fs::write(env_path, out).with_context(|| format!("写入配置失败: {}", env_path.display()))?;
+    fs::write(env_path, out).with_context(|| {
+        t!(
+            "pkg_registry.cmd.write_env_failed",
+            path = env_path.display()
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1161,14 +1315,30 @@ fn restore_data_backup(data_dir: &Path, backup: &Path) {
             let target = data_dir.join(entry.file_name());
             match bundle::restore_dir_children(&target, &entry.path()) {
                 Ok(()) => restored = true,
-                Err(e) => warn!("回滚数据项失败 {}: {e:#}", target.display()),
+                Err(e) => warn!(
+                    "{}",
+                    t!(
+                        "pkg_registry.cmd.rollback_data_item_failed",
+                        path = target.display(),
+                        error = format!("{e:#}")
+                    )
+                ),
             }
         }
     }
     if restored {
-        println!("已回滚数据到备份: {}", backup.display());
+        println!(
+            "{}",
+            t!("pkg_registry.cmd.data_rolled_back", path = backup.display())
+        );
     } else {
-        warn!("数据回滚未恢复任何内容: {}", backup.display());
+        warn!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.data_rollback_empty",
+                path = backup.display()
+            )
+        );
     }
 }
 
@@ -1214,7 +1384,14 @@ fn snapshot_src_files(src: &Path, root: &Path, backup: &Path) -> Result<Vec<Stri
                 fs::create_dir_all(parent)?;
             }
             fs::copy(&target, &b).with_context(|| {
-                format!("备份配置失败: {} -> {}", target.display(), b.display())
+                format!(
+                    "{}",
+                    t!(
+                        "pkg_registry.cmd.backup_config_failed",
+                        from = target.display(),
+                        to = b.display()
+                    )
+                )
             })?;
             saved.push(rel);
         }
@@ -1230,7 +1407,14 @@ fn restore_src_snapshot(root: &Path, backup: &Path, saved: &[String]) {
             let _ = fs::create_dir_all(parent);
         }
         if let Err(e) = fs::copy(&from, &to) {
-            warn!("回滚配置文件失败 {}: {e:#}", to.display());
+            warn!(
+                "{}",
+                t!(
+                    "pkg_registry.cmd.rollback_config_failed",
+                    path = to.display(),
+                    error = format!("{e:#}")
+                )
+            );
         }
     }
 }
@@ -1241,23 +1425,26 @@ fn verify_bundle_file(bundle_path: &Path) -> Result<bundle::BundleManifest> {
     let manifest = bundle::read_manifest_from_archive(bundle_path)?;
     crate::utils::validate_archive_paths(bundle_path)?;
     println!(
-        "bundle 校验通过: kind={} version={} arch={} schema=v{}",
-        manifest.kind_label(),
-        manifest.bundle_version,
-        manifest.arch,
-        manifest.schema_version
+        "{}",
+        t!(
+            "pkg_registry.cmd.bundle_verified",
+            kind = manifest.kind_label(),
+            version = manifest.bundle_version,
+            arch = manifest.arch,
+            schema = manifest.schema_version
+        ),
     );
     Ok(manifest)
 }
 
 /// 停服务之后替换数据失败时附带的说明：不做自动恢复，告诉用户现状和下一步。
 fn replace_failure_context(root: &Path) -> String {
-    format!(
-        "替换数据失败，私服当前处于停止状态。已移走的旧数据在 {} 下以 {} 开头的备份目录里，没有丢失。\n  \
-         排查原因后（通常是权限，需要 sudo）重新执行同一条命令即可完成",
-        root.display(),
-        consts::BACKUP_PREFIX,
+    t!(
+        "pkg_registry.cmd.replace_failed_state",
+        root = root.display(),
+        prefix = consts::BACKUP_PREFIX
     )
+    .to_string()
 }
 
 /// 停止已在运行的旧服务（仅在 compose 与 .env.offline 都存在时才是完整安装）
@@ -1266,7 +1453,10 @@ async fn stop_if_running(reg: &PkgRegistry) {
         && reg.env_path().exists()
         && let Err(e) = reg.down().await
     {
-        warn!("停止旧的私服服务失败（继续）: {e:#}");
+        warn!(
+            "{}",
+            t!("pkg_registry.cmd.stop_old_failed", error = format!("{e:#}"))
+        );
     }
 }
 
@@ -1287,15 +1477,18 @@ async fn install(
         && m != "offline"
         && m != "online"
     {
-        bail!("无效的 --mode: {m}（可选 offline / online）");
+        bail!("{}", t!("pkg_registry.cmd.invalid_mode", mode = m));
     }
 
     // 0. 零成本的检查放在最前面：已安装且未加 --force 时，不必先花几分钟校验数据包的 sha256
     let reg = PkgRegistry::new()?;
     if !force && reg.compose_path().is_file() && reg.env_path().is_file() {
         bail!(
-            "包私服已安装（{}）。\n  升级请使用: nuwax-cli pkg-registry update --package <软件包>（或 update-data 更新数据）\n  重新安装请追加 --force（保留数据，覆盖配置/镜像）",
-            reg.root().display()
+            "{}",
+            t!(
+                "pkg_registry.cmd.already_installed",
+                dir = reg.root().display()
+            ),
         );
     }
     if data_path.is_some() && reg.data_dir().is_dir() {
@@ -1306,29 +1499,28 @@ async fn install(
     // 1. 先校验（不产生任何副作用）
     let manifest = verify_bundle_file(package_path)?;
     if manifest.is_data() {
-        bail!(
-            "--package 需要「镜像仓库软件包」(kind=registry)，传入的是数据包。\n  \
-             数据包请使用: nuwax-cli pkg-registry update-data --bundle <path>"
-        );
+        bail!("{}", t!("pkg_registry.cmd.package_needs_registry"));
     }
     if manifest.images.is_empty() {
-        bail!("软件包 manifest 未声明任何镜像（images 为空）");
+        bail!("{}", t!("pkg_registry.cmd.manifest_no_images"));
     }
     check_bundle_arch(&manifest, allow_arch_mismatch)?;
     if let Some(d) = data_path {
         let dm = verify_bundle_file(d)?;
         if !dm.is_data() {
-            bail!(
-                "--data 需要「离线数据包」(kind=data)，传入的是软件包。\n  \
-                 请分别传入: --package <软件包> --data <数据包>"
-            );
+            bail!("{}", t!("pkg_registry.cmd.data_needs_data"));
         }
         check_bundle_arch(&dm, allow_arch_mismatch)?;
     }
 
     // 2. 根目录 + 权限预检
     let root = reg.root().to_path_buf();
-    fs::create_dir_all(&root).with_context(|| format!("创建私服目录失败: {}", root.display()))?;
+    fs::create_dir_all(&root).with_context(|| {
+        t!(
+            "pkg_registry.cmd.create_registry_dir_failed",
+            path = root.display()
+        )
+    })?;
     ensure_writable(&root)?;
     let data_dir = reg.data_dir();
     if data_dir.exists() && data_path.is_none() {
@@ -1384,10 +1576,20 @@ async fn install_staged(
     for img in &manifest.images {
         let tar = staging.join(&img.tar);
         if !tar.is_file() {
-            bail!("软件包缺少镜像 tar: {}", img.tar);
+            bail!(
+                "{}",
+                t!("pkg_registry.cmd.missing_image_tar", tar = img.tar)
+            );
         }
         let loaded = reg.load_image_tar(&tar).await?;
-        info!("镜像已载入: {} ({})", img.tar, loaded);
+        info!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.image_loaded",
+                tar = img.tar,
+                name = loaded
+            )
+        );
     }
     if let Some(devpi_img) = manifest.images.iter().find(|i| i.image.contains("devpi")) {
         verify_devpi_scripts(
@@ -1404,8 +1606,13 @@ async fn install_staged(
         let sd = data_staging.join(consts::DATA_DIR_NAME);
         let counts = bundle::check_data_integrity(&sd)?;
         println!(
-            "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
-            counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+            "{}",
+            t!(
+                "pkg_registry.cmd.data_verified",
+                npm = counts.npm_packages,
+                devpi = counts.devpi_files,
+                wheels = counts.devpi_wheels
+            ),
         );
         Some(sd)
     } else {
@@ -1426,12 +1633,19 @@ async fn install_staged(
             // 先建好 bind mount 源目录及各自的数据子目录，避免 docker compose 以 root 身份创建；
             // devpi 的 +files 目录是首次缓存下载时才惰性创建的，这里预创建空目录，保证
             // 空缓存安装后 verify/status 即可通过，不会误报“数据不完整”。
-            fs::create_dir_all(data_dir.join("verdaccio").join("data"))
-                .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+            fs::create_dir_all(data_dir.join("verdaccio").join("data")).with_context(|| {
+                t!(
+                    "pkg_registry.cmd.create_data_dir_failed",
+                    path = data_dir.display()
+                )
+            })?;
             fs::create_dir_all(data_dir.join("devpi").join("+files"))?;
             println!(
-                "未提供 --data：已初始化空数据目录（可稍后 update-data 导入）{}",
-                data_dir.display()
+                "{}",
+                t!(
+                    "pkg_registry.cmd.empty_data_initialized",
+                    path = data_dir.display()
+                ),
             );
         }
         None
@@ -1476,12 +1690,15 @@ async fn install_staged(
                 return Err(e);
             }
             println!(
-                "已从 .env.offline.example 生成 {}（已自动生成随机 DEVPI_ROOT_PASSWORD，权限 0600）\n   请查看并按需修改端口等配置",
-                reg.env_path().display()
+                "{}",
+                t!(
+                    "pkg_registry.cmd.env_generated",
+                    path = reg.env_path().display()
+                ),
             );
         } else {
             rollback(&data_dir, &backup);
-            bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
+            bail!("{}", t!("pkg_registry.cmd.src_missing_env_template"));
         }
     }
 
@@ -1585,16 +1802,19 @@ async fn install_staged(
         let cert_domains = ingress_plan
             .cert_domains
             .as_deref()
-            .context("内部错误：auto TLS 缺少证书域名")?;
+            .context(t!("pkg_registry.cmd.internal_tls_missing_domains"))?;
         let domains = parse_cert_domains(cert_domains)?;
         if let Err(e) = generate_self_signed_tls(reg.root(), &domains) {
             rollback(&data_dir, &backup);
             return Err(e);
         }
         println!(
-            "已自动生成内部 CA 与服务器证书（SAN: {}）：{}（ca.key 保留在管理员侧，请将 ca.crt 分发给客户端/沙箱镜像）",
-            domains.join(","),
-            reg.root().join("certs").join("ca.crt").display()
+            "{}",
+            t!(
+                "pkg_registry.cmd.tls_generated",
+                san = domains.join(","),
+                path = reg.root().join("certs").join("ca.crt").display()
+            ),
         );
     }
     if let Some((cert, key)) = &ingress_plan.tls_src
@@ -1607,7 +1827,7 @@ async fn install_staged(
         && let Err(e) = fs::create_dir_all(reg.data_dir().join("pingap"))
     {
         rollback(&data_dir, &backup);
-        return Err(e).context("创建 pingap 状态目录失败");
+        return Err(e).context(t!("pkg_registry.cmd.create_pingap_dir_failed"));
     }
     if ingress_plan.mode == "pingap"
         && !ingress_plan.config_keep
@@ -1645,7 +1865,7 @@ async fn install_staged(
     let staged_manifest = staging.join("manifest.json");
     if staged_manifest.is_file()
         && let Err(e) = fs::copy(&staged_manifest, reg.root().join("manifest.json"))
-            .with_context(|| "写入已安装 manifest.json 失败")
+            .with_context(|| t!("pkg_registry.cmd.write_manifest_failed"))
     {
         rollback(&data_dir, &backup);
         return Err(e);
@@ -1661,26 +1881,41 @@ async fn install_staged(
         if backup.is_some() && reg.compose_path().exists() && reg.env_path().exists() {
             let _ = reg.up().await;
         }
-        return Err(e).context("启动包私服失败，已回滚数据/配置");
+        return Err(e).context(t!("pkg_registry.cmd.start_failed_rolled_back"));
     }
     println!(
-        "✅ 包私服已启动 (project={}, dir={})",
-        consts::PROJECT_NAME,
-        reg.root().display()
+        "{}",
+        t!(
+            "pkg_registry.cmd.started",
+            project = consts::PROJECT_NAME,
+            dir = reg.root().display()
+        ),
     );
     if fresh_credentials
         && !credentials_lines.is_empty()
         && let Err(e) = write_credentials_file(&reg.root().join(".credentials"), &credentials_lines)
     {
-        warn!("写入初始凭据文件失败（可稍后手动重置密码）: {e:#}");
+        warn!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.write_credentials_warn",
+                error = format!("{e:#}")
+            )
+        );
     } else if fresh_credentials && !credentials_lines.is_empty() {
         println!(
-            "初始凭据已保存: {}（权限 0600，含 Verdaccio 发布账号与 devpi root 密码）",
-            reg.root().join(".credentials").display()
+            "{}",
+            t!(
+                "pkg_registry.cmd.credentials_saved",
+                path = reg.root().join(".credentials").display()
+            ),
         );
     }
     if let Some(b) = &backup {
-        println!("   旧数据已备份到: {}", b.display());
+        println!(
+            "{}",
+            t!("pkg_registry.cmd.old_data_backed_up", path = b.display())
+        );
     }
     Ok(())
 }
@@ -1689,13 +1924,10 @@ async fn install_staged(
 async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Result<()> {
     let manifest = verify_bundle_file(package_path)?;
     if manifest.is_data() {
-        bail!(
-            "update 需要「镜像仓库软件包」(kind=registry)，传入的是数据包。\n  \
-             数据包请使用: nuwax-cli pkg-registry update-data --bundle <path>"
-        );
+        bail!("{}", t!("pkg_registry.cmd.update_needs_registry"));
     }
     if manifest.images.is_empty() {
-        bail!("软件包 manifest 未声明任何镜像（images 为空）");
+        bail!("{}", t!("pkg_registry.cmd.manifest_no_images"));
     }
     check_bundle_arch(&manifest, allow_arch_mismatch)?;
 
@@ -1704,9 +1936,8 @@ async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Resul
     ensure_writable(reg.root())?;
     let existing_env = read_env_map(&reg.env_path());
     if existing_env.get("REGISTRY_INGRESS").map(String::as_str) == Some("pingap") {
-        manifest_pingap_image(&manifest).context(
-            "当前已启用 REGISTRY_INGRESS=pingap，但新软件包不含 Pingap 入口镜像；请使用新版软件包",
-        )?;
+        manifest_pingap_image(&manifest)
+            .context(t!("pkg_registry.cmd.update_ingress_without_pingap"))?;
         let tls_mode = existing_env
             .get("PINGAP_TLS_MODE")
             .map(String::as_str)
@@ -1714,9 +1945,8 @@ async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Resul
         if !tls_mode.starts_with("acme") {
             let cert = reg.root().join("certs").join("tls.crt");
             let key = reg.root().join("certs").join("tls.key");
-            validate_tls_pair(&cert, &key).context(
-                "已启用 HTTPS 入口，但证书文件缺失/无效；请先在 certs/ 放置 tls.crt/tls.key",
-            )?;
+            validate_tls_pair(&cert, &key)
+                .context(t!("pkg_registry.cmd.update_ingress_cert_missing"))?;
             let domains_raw = existing_env
                 .get("PINGAP_CERT_DOMAINS")
                 .filter(|s| !s.trim().is_empty())
@@ -1737,8 +1967,11 @@ async fn update_package(package_path: &Path, allow_arch_mismatch: bool) -> Resul
             let domains = parse_cert_domains(&domains_raw)?;
             if !cert_covers_domains(&cert, &domains)? {
                 bail!(
-                    "已启用 HTTPS 入口，但证书 SAN 未覆盖域名（{}）；请更换 certs/tls.crt|tls.key",
-                    domains.join(",")
+                    "{}",
+                    t!(
+                        "pkg_registry.cmd.update_ingress_san_not_covering",
+                        domains = domains.join(",")
+                    )
                 );
             }
         }
@@ -1762,10 +1995,20 @@ async fn update_package_staged(
     for img in &manifest.images {
         let tar = staging.join(&img.tar);
         if !tar.is_file() {
-            bail!("软件包缺少镜像 tar: {}", img.tar);
+            bail!(
+                "{}",
+                t!("pkg_registry.cmd.missing_image_tar", tar = img.tar)
+            );
         }
         let loaded = reg.load_image_tar(&tar).await?;
-        info!("镜像已载入: {} ({})", img.tar, loaded);
+        info!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.image_loaded",
+                tar = img.tar,
+                name = loaded
+            )
+        );
     }
     if let Some(devpi_img) = manifest.images.iter().find(|i| i.image.contains("devpi")) {
         verify_devpi_scripts(
@@ -1796,7 +2039,7 @@ async fn update_package_staged(
     let write_result: Result<()> = (|| {
         bundle::copy_src_tree(&src_dir, reg.root())?;
         if !reg.env_path().is_file() {
-            bail!("软件包 src/ 缺少 .env.offline / .env.offline.example（离线配置模板）");
+            bail!("{}", t!("pkg_registry.cmd.src_missing_env_template"));
         }
         ensure_env_defaults(&reg.env_path(), &reg.root().join(".env.offline.example"))?;
         if let Some(img) = manifest_pingap_image(manifest)
@@ -1807,7 +2050,7 @@ async fn update_package_staged(
         let staged_manifest = staging.join("manifest.json");
         if staged_manifest.is_file() {
             fs::copy(&staged_manifest, reg.root().join("manifest.json"))
-                .context("写入已安装 manifest.json 失败")?;
+                .context(t!("pkg_registry.cmd.write_manifest_failed"))?;
         }
         Ok(())
     })();
@@ -1824,11 +2067,15 @@ async fn update_package_staged(
     if let Err(e) = start_result {
         restore_all();
         let _ = reg.up().await;
-        return Err(e).context("启动更新后的包私服失败，已回滚配置");
+        return Err(e).context(t!("pkg_registry.cmd.updated_start_failed_rolled_back"));
     }
     println!(
-        "✅ 镜像仓库软件已更新（数据未改动）version={} arch={}",
-        manifest.bundle_version, manifest.arch
+        "{}",
+        t!(
+            "pkg_registry.cmd.software_updated",
+            version = manifest.bundle_version,
+            arch = manifest.arch
+        ),
     );
     Ok(())
 }
@@ -1851,10 +2098,7 @@ async fn update_data(
 
     let manifest = verify_bundle_file(bundle_path)?;
     if !manifest.is_data() {
-        bail!(
-            "update-data 需要「离线数据包」(kind=data)，传入的是软件包。\n  \
-             软件包请使用: nuwax-cli pkg-registry install --package <path> 或 update --package <path>"
-        );
+        bail!("{}", t!("pkg_registry.cmd.update_data_needs_data"));
     }
     check_bundle_arch(&manifest, allow_arch_mismatch)?;
 
@@ -1879,8 +2123,13 @@ async fn update_data_staged(
     let staged_data = staging.join(consts::DATA_DIR_NAME);
     let counts = bundle::check_data_integrity(&staged_data)?;
     println!(
-        "数据校验通过: npm 包 {} / devpi 文件 {}（wheel {}）",
-        counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+        "{}",
+        t!(
+            "pkg_registry.cmd.data_verified",
+            npm = counts.npm_packages,
+            devpi = counts.devpi_files,
+            wheels = counts.devpi_wheels
+        ),
     );
 
     stop_if_running(reg).await;
@@ -1900,14 +2149,17 @@ async fn update_data_staged(
             restore_data_backup(&data_dir, b);
             let _ = reg.up().await;
         }
-        return Err(e).context("更新数据后启动私服失败，已尝试回滚旧数据");
+        return Err(e).context(t!("pkg_registry.cmd.update_data_start_failed"));
     }
     println!(
-        "✅ 离线数据已更新（仅替换 data/，镜像与配置未改动）data_rev={}",
-        manifest.data_rev
+        "{}",
+        t!("pkg_registry.cmd.data_updated", rev = manifest.data_rev),
     );
     if let Some(b) = &backup {
-        println!("   旧数据已备份到: {}", b.display());
+        println!(
+            "{}",
+            t!("pkg_registry.cmd.old_data_backed_up", path = b.display())
+        );
     }
     Ok(())
 }
@@ -1919,8 +2171,11 @@ async fn export(out_dir: Option<&Path>, data_rev: Option<&str>, arch: Option<&st
     let data_dir = reg.data_dir();
     if !data_dir.is_dir() {
         bail!(
-            "未找到数据目录: {}\n  请先执行 install --package/--data 或 update-data",
-            data_dir.display()
+            "{}",
+            t!(
+                "pkg_registry.cmd.data_dir_not_found",
+                path = data_dir.display()
+            )
         );
     }
 
@@ -1953,11 +2208,17 @@ async fn export(out_dir: Option<&Path>, data_rev: Option<&str>, arch: Option<&st
         .ok()
         .and_then(|s| s.split_whitespace().next().map(str::to_string))
         .unwrap_or_default();
-    println!("✅ 已导出数据包: {}", pkg.display());
+    println!(
+        "{}",
+        t!(
+            "pkg_registry.cmd.data_bundle_exported",
+            path = pkg.display()
+        )
+    );
     println!("   sha256: {digest}");
     println!(
-        "   用法: nuwax-cli pkg-registry update-data --bundle {}  (或 install --data)",
-        pkg.display()
+        "{}",
+        t!("pkg_registry.cmd.export_usage", path = pkg.display())
     );
     Ok(())
 }
@@ -1975,9 +2236,12 @@ async fn replace_data_with_staging(
             bundle::merge_private_packages(&data_dir, staged_data, consts::PRIVATE_NPM_SCOPE)?;
         if !restored.is_empty() {
             println!(
-                "已保留客户私有包 {} 个: {}",
-                restored.len(),
-                restored.join(", ")
+                "{}",
+                t!(
+                    "pkg_registry.cmd.private_packages_kept",
+                    count = restored.len(),
+                    names = restored.join(", ")
+                ),
             );
         }
     }
@@ -1989,16 +2253,24 @@ async fn replace_data_with_staging(
         .root()
         .join(format!("{}{}", consts::BACKUP_PREFIX, now_marker()));
     let had_old = data_dir.exists();
-    fs::create_dir_all(&data_dir)
-        .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+    fs::create_dir_all(&data_dir).with_context(|| {
+        t!(
+            "pkg_registry.cmd.create_data_dir_failed",
+            path = data_dir.display()
+        )
+    })?;
 
     for entry in fs::read_dir(staged_data)? {
         let entry = entry?;
         let name = entry.file_name();
         let target = data_dir.join(&name);
         let backup_sub = backup.join(&name);
-        bundle::swap_dir_children(&target, &entry.path(), &backup_sub)
-            .with_context(|| format!("替换数据内容失败: {}", target.display()))?;
+        bundle::swap_dir_children(&target, &entry.path(), &backup_sub).with_context(|| {
+            t!(
+                "pkg_registry.cmd.replace_content_failed",
+                path = target.display()
+            )
+        })?;
     }
     if !had_old {
         // 首次安装没有旧数据可备份，清掉 swap 建出来的空 backup 目录
@@ -2011,8 +2283,12 @@ async fn replace_data_with_staging(
 /// 把 `--mode` 写进 `.env.offline`（REGISTRY_MODE 同时驱动 verdaccio 配置与 devpi 模式）。
 /// 兼容旧环境：旧版本遗留的 `VERDACCIO_CONFIG=` 行会被移除（新 compose 不再使用该变量）。
 fn apply_mode(env_path: &Path, mode: &str) -> Result<()> {
-    let content = fs::read_to_string(env_path)
-        .with_context(|| format!("读取配置失败: {}", env_path.display()))?;
+    let content = fs::read_to_string(env_path).with_context(|| {
+        t!(
+            "pkg_registry.cmd.read_env_failed",
+            path = env_path.display()
+        )
+    })?;
     let mut out = String::new();
     let mut saw_mode = false;
     for line in content.lines() {
@@ -2030,7 +2306,12 @@ fn apply_mode(env_path: &Path, mode: &str) -> Result<()> {
     if !saw_mode {
         out.push_str(&format!("REGISTRY_MODE={mode}\n"));
     }
-    fs::write(env_path, out).with_context(|| format!("写入配置失败: {}", env_path.display()))?;
+    fs::write(env_path, out).with_context(|| {
+        t!(
+            "pkg_registry.cmd.write_env_failed",
+            path = env_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -2061,12 +2342,16 @@ fn verify_devpi_scripts(
         let output = Command::new("docker")
             .args(["run", "--rm", "--entrypoint", "sha256sum", image, path])
             .output()
-            .with_context(|| format!("执行 devpi {label} 自检失败（docker run）"))?;
+            .with_context(|| t!("pkg_registry.cmd.devpi_check_run_failed", label = label))?;
         if !output.status.success() {
             bail!(
-                "devpi {label} 自检失败: docker 退出码 {:?}\n{}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
+                "{}",
+                t!(
+                    "pkg_registry.cmd.devpi_check_failed",
+                    label = label,
+                    code = format!("{:?}", output.status.code()),
+                    error = String::from_utf8_lossy(&output.stderr)
+                ),
             );
         }
         let actual = String::from_utf8_lossy(&output.stdout)
@@ -2076,13 +2361,20 @@ fn verify_devpi_scripts(
             .to_string();
         if actual != expected {
             bail!(
-                "devpi 镜像内 {label} 与 manifest 不一致 —— 镜像可能在修改脚本之前构建\n  \
-                 期望: {expected}\n  实际: {actual}\n  镜像: {image} ({path})"
+                "{}",
+                t!(
+                    "pkg_registry.cmd.devpi_script_mismatch",
+                    label = label,
+                    expected = expected,
+                    actual = actual,
+                    image = image,
+                    path = path
+                ),
             );
         }
     }
     if !checked_any {
-        warn!("manifest 未提供 devpi 脚本校验和，跳过版本自检");
+        warn!("{}", t!("pkg_registry.cmd.devpi_check_skipped"));
     }
     Ok(())
 }
@@ -2090,7 +2382,13 @@ fn verify_devpi_scripts(
 async fn status() -> Result<()> {
     let reg = PkgRegistry::new()?;
     if !reg.compose_path().exists() {
-        println!("包私服未安装（缺少 {}）", reg.compose_path().display());
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.not_installed_short",
+                path = reg.compose_path().display()
+            )
+        );
         return Ok(());
     }
     reg.ensure_installed()?;
@@ -2109,9 +2407,12 @@ async fn status() -> Result<()> {
         .unwrap_or_else(|| "3141".to_string());
     let services = reg.status().await?;
     println!(
-        "包私服状态 (project={}, mode={}):",
-        consts::PROJECT_NAME,
-        mode
+        "{}",
+        t!(
+            "pkg_registry.cmd.status_title",
+            project = consts::PROJECT_NAME,
+            mode = mode
+        )
     );
     println!("  npm/pnpm : http://127.0.0.1:{verd}");
     println!("  pip/uv   : http://127.0.0.1:{pypi}/root/pypi/+simple/");
@@ -2135,11 +2436,14 @@ async fn status() -> Result<()> {
             .get("PINGAP_TLS_MODE")
             .cloned()
             .unwrap_or_else(|| "static".to_string());
-        println!("  HTTPS 入口: Pingap 已启用 (tls_mode={tls_mode})");
+        println!("{}", t!("pkg_registry.cmd.https_enabled", mode = tls_mode));
         println!("    npm/pnpm : https://{npm_host}{suffix}");
         println!("    pip/uv   : https://{pypi_host}{suffix}/root/pypi/+simple/");
     } else {
-        println!("  HTTPS 入口: 未启用（REGISTRY_INGRESS={ingress}）");
+        println!(
+            "{}",
+            t!("pkg_registry.cmd.https_disabled", ingress = ingress)
+        );
     }
     for s in &services {
         if s.name == "pingap" && ingress != "pingap" {
@@ -2149,10 +2453,15 @@ async fn status() -> Result<()> {
     }
     match bundle::check_data_integrity(&reg.data_dir()) {
         Ok(counts) => println!(
-            "缓存数据: npm 包 {} / devpi 文件 {}（wheel {}）",
-            counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+            "{}",
+            t!(
+                "pkg_registry.cmd.cache_data",
+                npm = counts.npm_packages,
+                devpi = counts.devpi_files,
+                wheels = counts.devpi_wheels
+            )
         ),
-        Err(_) => println!("缓存数据: 尚未导入或未初始化"),
+        Err(_) => println!("{}", t!("pkg_registry.cmd.cache_data_missing")),
     }
     if let Ok(entries) = fs::read_dir(reg.root()) {
         let backups = entries
@@ -2164,27 +2473,39 @@ async fn status() -> Result<()> {
             })
             .count();
         if backups > 0 {
-            println!("数据备份: {backups} 份（{}）", reg.root().display());
+            println!(
+                "{}",
+                t!(
+                    "pkg_registry.cmd.backups_count",
+                    count = backups,
+                    path = reg.root().display()
+                )
+            );
         }
     }
     if let Ok(content) = fs::read_to_string(reg.root().join("manifest.json"))
         && let Ok(m) = serde_json::from_str::<bundle::BundleManifest>(&content)
     {
         println!(
-            "已安装版本: {} ({}, schema v{})",
-            m.bundle_version, m.arch, m.schema_version
+            "{}",
+            t!(
+                "pkg_registry.cmd.installed_version",
+                version = m.bundle_version,
+                arch = m.arch,
+                schema = m.schema_version
+            )
         );
     }
     if let Some(pw) = env_map.get("DEVPI_ROOT_PASSWORD")
         && pw.contains("change-me")
     {
-        println!("⚠️ DEVPI_ROOT_PASSWORD 仍为占位符，请修改 .env.offline 后 stop → start");
+        println!("{}", t!("pkg_registry.cmd.password_placeholder_status"));
     }
     Ok(())
 }
 
 async fn doctor() -> Result<()> {
-    println!("包私服环境诊断:");
+    println!("{}", t!("pkg_registry.cmd.doctor_title"));
     let mut critical = 0usize;
     let docker_ok = Command::new("docker")
         .arg("version")
@@ -2192,9 +2513,9 @@ async fn doctor() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if docker_ok {
-        println!("  ✓ docker 可用");
+        println!("{}", t!("pkg_registry.cmd.docker_available"));
     } else {
-        println!("  ✗ docker 不可用（未安装或当前用户无权限）");
+        println!("{}", t!("pkg_registry.cmd.docker_unavailable"));
         critical += 1;
     }
     let compose_ok = Command::new("docker")
@@ -2203,15 +2524,21 @@ async fn doctor() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if compose_ok {
-        println!("  ✓ docker compose V2 可用");
+        println!("{}", t!("pkg_registry.cmd.compose_available"));
     } else {
-        println!("  ✗ docker compose V2 不可用");
+        println!("{}", t!("pkg_registry.cmd.compose_unavailable"));
         critical += 1;
     }
 
     let reg = PkgRegistry::new()?;
     if reg.env_path().is_file() {
-        println!("  ✓ 配置文件: {}", reg.env_path().display());
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.config_file",
+                path = reg.env_path().display()
+            )
+        );
         let map = read_env_map(&reg.env_path());
         let mode = map
             .get("REGISTRY_MODE")
@@ -2225,7 +2552,15 @@ async fn doctor() -> Result<()> {
             .get("DEVPI_PORT")
             .and_then(|v| v.parse().ok())
             .unwrap_or(3141);
-        println!("    · 模式={mode}, npm={verd}, PyPI={pypi}");
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.doctor_mode_line",
+                mode = mode,
+                npm = verd,
+                pypi = pypi
+            )
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2233,9 +2568,12 @@ async fn doctor() -> Result<()> {
                 let perm = meta.permissions().mode() & 0o777;
                 if perm & 0o077 != 0 {
                     println!(
-                        "    ⚠️ {} 权限为 {:o}，建议 chmod 600（含密码）",
-                        reg.env_path().display(),
-                        perm
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.env_permissions",
+                            path = reg.env_path().display(),
+                            perm = format!("{perm:o}")
+                        )
                     );
                 }
             }
@@ -2245,12 +2583,18 @@ async fn doctor() -> Result<()> {
             .map(|p| p.contains("change-me"))
             .unwrap_or(false)
         {
-            println!("    ⚠️ DEVPI_ROOT_PASSWORD 仍为占位符，请修改并 stop → start");
+            println!("{}", t!("pkg_registry.cmd.password_placeholder_doctor"));
         }
         for (label, port) in [("npm", verd), ("PyPI", pypi)] {
             match TcpListener::bind(("0.0.0.0", port)) {
-                Ok(_) => println!("    ✓ {label} 端口 {port} 空闲（服务未运行）"),
-                Err(_) => println!("    ⚠️ {label} 端口 {port} 被占用（若私服已运行则正常）"),
+                Ok(_) => println!(
+                    "{}",
+                    t!("pkg_registry.cmd.port_free", label = label, port = port)
+                ),
+                Err(_) => println!(
+                    "{}",
+                    t!("pkg_registry.cmd.port_in_use", label = label, port = port)
+                ),
             }
         }
         let ingress = map
@@ -2272,10 +2616,22 @@ async fn doctor() -> Result<()> {
                 && valid_public_host(&pypi_host)
                 && npm_host != pypi_host
             {
-                println!("    ✓ HTTPS 入口域名: npm={npm_host} pypi={pypi_host}");
+                println!(
+                    "{}",
+                    t!(
+                        "pkg_registry.cmd.ingress_domains",
+                        npm = npm_host,
+                        pypi = pypi_host
+                    )
+                );
             } else {
                 println!(
-                    "    ✗ HTTPS 入口域名无效/缺失（NPM_PUBLIC_HOST={npm_host:?} PYPI_PUBLIC_HOST={pypi_host:?}）"
+                    "{}",
+                    t!(
+                        "pkg_registry.cmd.ingress_domains_invalid",
+                        npm = format!("{npm_host:?}"),
+                        pypi = format!("{pypi_host:?}")
+                    )
                 );
                 critical += 1;
             }
@@ -2298,24 +2654,41 @@ async fn doctor() -> Result<()> {
                 ) && !service_url.trim().is_empty()
                 {
                     println!(
-                        "    ✓ HTTPS 入口证书: ACME DNS-01（provider={provider}）由 Pingap 自动申请/续期"
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.ingress_cert_acme_dns",
+                            provider = provider
+                        )
                     );
                 } else {
                     println!(
-                        "    ✗ ACME DNS-01 配置不完整: PINGAP_ACME_DNS_PROVIDER={provider:?} PINGAP_ACME_DNS_SERVICE_URL 为空或 provider 不支持"
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.ingress_acme_dns_incomplete",
+                            provider = format!("{provider:?}")
+                        )
                     );
                     critical += 1;
                 }
             } else if tls_mode.starts_with("acme") {
-                println!("    ✓ HTTPS 入口证书: ACME 模式（{tls_mode}）由 Pingap 自动申请/续期");
+                println!(
+                    "{}",
+                    t!("pkg_registry.cmd.ingress_cert_acme", mode = tls_mode)
+                );
             } else {
                 let cert = reg.root().join("certs").join("tls.crt");
                 let key = reg.root().join("certs").join("tls.key");
                 let mut cert_ok = true;
                 match validate_tls_pair(&cert, &key) {
-                    Ok(()) => println!("    ✓ HTTPS 入口证书可读且与私钥匹配"),
+                    Ok(()) => println!("{}", t!("pkg_registry.cmd.ingress_cert_ok")),
                     Err(e) => {
-                        println!("    ✗ HTTPS 入口证书无效: {e:#}");
+                        println!(
+                            "{}",
+                            t!(
+                                "pkg_registry.cmd.ingress_cert_invalid",
+                                error = format!("{e:#}")
+                            )
+                        );
                         critical += 1;
                         cert_ok = false;
                     }
@@ -2329,13 +2702,25 @@ async fn doctor() -> Result<()> {
                     match parse_cert_domains(&domains_raw).and_then(|domains| {
                         cert_covers_domains(&cert, &domains).map(|ok| (domains, ok))
                     }) {
-                        Ok((_, true)) => println!("    ✓ HTTPS 入口证书 SAN 覆盖配置域名"),
+                        Ok((_, true)) => println!("{}", t!("pkg_registry.cmd.ingress_san_ok")),
                         Ok((domains, false)) => {
-                            println!("    ✗ HTTPS 入口证书 SAN 未覆盖域名: {}", domains.join(","));
+                            println!(
+                                "{}",
+                                t!(
+                                    "pkg_registry.cmd.ingress_san_missing",
+                                    domains = domains.join(",")
+                                )
+                            );
                             critical += 1;
                         }
                         Err(e) => {
-                            println!("    ✗ 无法校验证书 SAN: {e:#}");
+                            println!(
+                                "{}",
+                                t!(
+                                    "pkg_registry.cmd.ingress_san_error",
+                                    error = format!("{e:#}")
+                                )
+                            );
                             critical += 1;
                         }
                     }
@@ -2346,9 +2731,23 @@ async fn doctor() -> Result<()> {
                     continue;
                 }
                 match TcpListener::bind(("0.0.0.0", port)) {
-                    Ok(_) => println!("    ✓ {label} 入口端口 {port} 空闲（服务未运行）"),
+                    Ok(_) => println!(
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.ingress_port_free",
+                            label = label,
+                            port = port
+                        )
+                    ),
                     Err(_) => {
-                        println!("    ⚠️ {label} 入口端口 {port} 被占用（若 pingap 已运行则正常）")
+                        println!(
+                            "{}",
+                            t!(
+                                "pkg_registry.cmd.ingress_port_in_use",
+                                label = label,
+                                port = port
+                            )
+                        )
                     }
                 }
             }
@@ -2377,46 +2776,83 @@ async fn doctor() -> Result<()> {
                     .output()
                 {
                     Ok(o) if o.status.success() => {
-                        println!("    ✓ pingap 配置校验通过 (-t --strict)")
+                        println!("{}", t!("pkg_registry.cmd.pingap_config_ok"))
                     }
                     Ok(o) => {
                         println!(
-                            "    ✗ pingap 配置校验失败: {}",
-                            String::from_utf8_lossy(&o.stderr).trim()
+                            "{}",
+                            t!(
+                                "pkg_registry.cmd.pingap_config_invalid",
+                                error = String::from_utf8_lossy(&o.stderr).trim()
+                            )
                         );
                         critical += 1;
                     }
-                    Err(e) => println!("    ⚠️ 无法执行 pingap 配置校验: {e}"),
+                    Err(e) => println!("{}", t!("pkg_registry.cmd.pingap_config_error", error = e)),
                 }
             }
         }
     } else {
-        println!("  ⚠️ 尚未安装私服（缺少 {}）", reg.env_path().display());
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.doctor_not_installed",
+                path = reg.env_path().display()
+            )
+        );
     }
 
     if reg.data_dir().exists() {
         match bundle::check_data_integrity(&reg.data_dir()) {
             Ok(c) => println!(
-                "  ✓ 数据完整性: npm 包 {} / devpi 文件 {}（wheel {}）",
-                c.npm_packages, c.devpi_files, c.devpi_wheels
+                "{}",
+                t!(
+                    "pkg_registry.cmd.integrity_ok",
+                    npm = c.npm_packages,
+                    devpi = c.devpi_files,
+                    wheels = c.devpi_wheels
+                )
             ),
-            Err(e) => println!("  ⚠️ 数据未导入或未初始化: {e:#}"),
+            Err(e) => println!(
+                "{}",
+                t!(
+                    "pkg_registry.cmd.integrity_missing",
+                    error = format!("{e:#}")
+                )
+            ),
         }
     }
     if reg.compose_path().is_file() && reg.env_path().is_file() && docker_ok {
         match reg.status().await {
             Ok(services) => {
                 for s in &services {
-                    println!("  · 容器 {:<10} {:?}  {}", s.name, s.status, s.image);
+                    println!(
+                        "{}",
+                        t!(
+                            "pkg_registry.cmd.container_line",
+                            name = format!("{:<10}", s.name),
+                            status = format!("{:?}", s.status),
+                            image = s.image
+                        )
+                    );
                 }
             }
-            Err(e) => println!("  ⚠️ 查询容器状态失败: {e:#}"),
+            Err(e) => println!(
+                "{}",
+                t!(
+                    "pkg_registry.cmd.container_status_failed",
+                    error = format!("{e:#}")
+                )
+            ),
         }
     }
     if critical > 0 {
-        bail!("诊断发现 {critical} 项关键问题，请先修复");
+        bail!(
+            "{}",
+            t!("pkg_registry.cmd.doctor_critical", count = critical)
+        );
     }
-    println!("诊断完成（⚠️ 项请按提示人工确认）");
+    println!("{}", t!("pkg_registry.cmd.doctor_done"));
     Ok(())
 }
 
@@ -2425,7 +2861,7 @@ async fn start() -> Result<()> {
     reg.ensure_installed()?;
     reg.up().await?;
     reg.wait_healthy(180).await?;
-    println!("✅ 包私服已启动并健康就绪");
+    println!("{}", t!("pkg_registry.cmd.started_healthy"));
     Ok(())
 }
 
@@ -2433,7 +2869,7 @@ async fn stop() -> Result<()> {
     let reg = PkgRegistry::new()?;
     reg.ensure_installed()?;
     reg.down().await?;
-    println!("包私服已停止（数据保留）");
+    println!("{}", t!("pkg_registry.cmd.stopped"));
     Ok(())
 }
 
@@ -2441,7 +2877,7 @@ async fn restart() -> Result<()> {
     let reg = PkgRegistry::new()?;
     reg.ensure_installed()?;
     reg.restart().await?;
-    println!("✅ 包私服已重启");
+    println!("{}", t!("pkg_registry.cmd.restarted"));
     Ok(())
 }
 
@@ -2469,14 +2905,28 @@ async fn verify(bundle_path: Option<&Path>) -> Result<()> {
     reg.ensure_installed()?;
     let counts = bundle::check_data_integrity(&reg.data_dir())?;
     println!(
-        "数据完整性: npm 包 {} / devpi 文件 {}（wheel {}）",
-        counts.npm_packages, counts.devpi_files, counts.devpi_wheels
+        "{}",
+        t!(
+            "pkg_registry.cmd.integrity_line",
+            npm = counts.npm_packages,
+            devpi = counts.devpi_files,
+            wheels = counts.devpi_wheels
+        )
     );
     let mf = reg.root().join("manifest.json");
     if mf.is_file() {
-        println!("已安装 manifest: {}", mf.display());
+        println!(
+            "{}",
+            t!("pkg_registry.cmd.installed_manifest", path = mf.display())
+        );
     } else {
-        warn!("缺少已安装 manifest.json: {}", mf.display());
+        warn!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.manifest_missing_warn",
+                path = mf.display()
+            )
+        );
     }
     Ok(())
 }
@@ -2495,24 +2945,29 @@ async fn uninstall(purge_data: bool) -> Result<()> {
         && reg.env_path().is_file()
         && let Err(e) = reg.down().await
     {
-        warn!("停止包私服失败（继续卸载）: {e:#}");
+        warn!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.uninstall_stop_failed",
+                error = format!("{e:#}")
+            )
+        );
     }
     if purge_data {
         let data = reg.data_dir();
         if data.exists() {
-            fs::remove_dir_all(&data).with_context(|| {
-                format!(
-                    "删除数据目录失败: {}（容器已停止并移除；数据目录里的内容需要 root 权限才能删除时，请使用 sudo 重跑）",
-                    data.display()
-                )
-            })?;
-            println!("已删除数据目录 {}", data.display());
+            fs::remove_dir_all(&data)
+                .with_context(|| t!("pkg_registry.cmd.purge_failed", path = data.display()))?;
+            println!(
+                "{}",
+                t!("pkg_registry.cmd.data_deleted", path = data.display())
+            );
         }
     }
     if purge_data {
-        println!("包私服容器已停止并移除，数据目录已删除");
+        println!("{}", t!("pkg_registry.cmd.uninstalled_purged"));
     } else {
-        println!("包私服容器已停止并移除（数据目录未删除；如需删除请加 --purge-data）");
+        println!("{}", t!("pkg_registry.cmd.uninstalled_kept"));
     }
     Ok(())
 }
@@ -2860,7 +3315,11 @@ mod tests {
         let err = resolve_install_ingress(&reg, &manifest, &wildcard_http, &HashMap::new())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("HTTP-01 不支持通配符"), "unexpected: {err}");
+        // 默认语言是英文；报错文案走 t!，这里断言英文原文
+        assert!(
+            err.contains("does not support wildcard"),
+            "unexpected: {err}"
+        );
 
         let bad_domains = IngressOptions {
             cert_domains: Some("bad host".to_string()),

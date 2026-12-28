@@ -17,6 +17,7 @@ use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 
 use crate::docker_service::pkg_registry::PkgRegistry;
+use rust_i18n::t;
 
 const MARK_START: &str = "# >>> nuwax-cli packages-registry managed >>>";
 const MARK_END: &str = "# <<< nuwax-cli packages-registry managed <<<";
@@ -127,7 +128,13 @@ fn resolve_rcoder_config(platform_dir: &Path, explicit: Option<&Path>) -> Result
     if let Some(path) = explicit {
         let path = resolve_platform_path(platform_dir, path);
         if !path.is_file() {
-            bail!("rcoder 配置文件不存在: {}", path.display());
+            bail!(
+                "{}",
+                t!(
+                    "pkg_registry.env.rcoder_config_not_found",
+                    path = path.display()
+                )
+            );
         }
         return Ok(path);
     }
@@ -138,8 +145,11 @@ fn resolve_rcoder_config(platform_dir: &Path, explicit: Option<&Path>) -> Result
         }
     }
     bail!(
-        "未找到 rcoder 配置文件（已尝试 {}；可用 --rcoder-config 指定）",
-        platform_dir.join("config/rcoder/config.yml").display()
+        "{}",
+        t!(
+            "pkg_registry.env.rcoder_config_not_found_tried",
+            path = platform_dir.join("config/rcoder/config.yml").display()
+        )
     )
 }
 
@@ -149,7 +159,13 @@ fn resolve_compose_files(platform_dir: &Path, explicit: &[PathBuf]) -> Result<Ve
         for raw in explicit {
             let path = resolve_platform_path(platform_dir, raw);
             if !path.is_file() {
-                bail!("Compose 文件不存在: {}", path.display());
+                bail!(
+                    "{}",
+                    t!(
+                        "pkg_registry.env.compose_file_not_found",
+                        path = path.display()
+                    )
+                );
             }
             if !out.contains(&path) {
                 out.push(path);
@@ -169,8 +185,11 @@ fn resolve_compose_files(platform_dir: &Path, explicit: &[PathBuf]) -> Result<Ve
         .collect();
     if found.is_empty() {
         bail!(
-            "未找到 Compose 文件（已尝试 {}；可用 --compose-file 指定）",
-            candidates.join(" / ")
+            "{}",
+            t!(
+                "pkg_registry.env.compose_file_not_found_tried",
+                tried = candidates.join(" / ")
+            )
         );
     }
     Ok(found)
@@ -212,7 +231,12 @@ fn write_marked_env(path: &Path, block_lines: &[String]) -> Result<()> {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => {
-            return Err(err).with_context(|| format!("读取平台配置失败: {}", path.display()));
+            return Err(err).with_context(|| {
+                t!(
+                    "pkg_registry.env.read_platform_config_failed",
+                    path = path.display()
+                )
+            });
         }
     };
     let cleaned = remove_marked_blocks(&content);
@@ -228,7 +252,12 @@ fn write_marked_env(path: &Path, block_lines: &[String]) -> Result<()> {
     }
     out.push_str(MARK_END);
     out.push('\n');
-    fs::write(path, out).with_context(|| format!("写入平台配置失败: {}", path.display()))
+    fs::write(path, out).with_context(|| {
+        t!(
+            "pkg_registry.env.write_platform_config_failed",
+            path = path.display()
+        )
+    })
 }
 
 /// 在 config.yml 的每个 `environment:` 映射下注入 managed 块。
@@ -240,11 +269,19 @@ fn patch_rcoder_config(
     env_lines: &[(&str, String)],
     remove_only: bool,
 ) -> Result<usize> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("读取 rcoder 配置失败: {}", path.display()))?;
+    let content = fs::read_to_string(path).with_context(|| {
+        t!(
+            "pkg_registry.env.read_rcoder_config_failed",
+            path = path.display()
+        )
+    })?;
     if remove_only {
-        fs::write(path, remove_marked_blocks_restore(&content))
-            .with_context(|| format!("写入 rcoder 配置失败: {}", path.display()))?;
+        fs::write(path, remove_marked_blocks_restore(&content)).with_context(|| {
+            t!(
+                "pkg_registry.env.write_rcoder_config_failed",
+                path = path.display()
+            )
+        })?;
         return Ok(0);
     }
     let cleaned = remove_marked_blocks_restore(&content);
@@ -321,14 +358,22 @@ fn patch_rcoder_config(
     }
     if count == 0 {
         bail!(
-            "未在 {} 中找到 `environment:` 配置块，无法注入包源 env",
-            path.display()
+            "{}",
+            t!(
+                "pkg_registry.env.environment_block_not_found",
+                path = path.display()
+            )
         );
     }
     if !had_trailing_newline && out.ends_with('\n') {
         out.pop();
     }
-    fs::write(path, out).with_context(|| format!("写入 rcoder 配置失败: {}", path.display()))?;
+    fs::write(path, out).with_context(|| {
+        t!(
+            "pkg_registry.env.write_rcoder_config_failed",
+            path = path.display()
+        )
+    })?;
     Ok(count)
 }
 
@@ -341,11 +386,19 @@ fn patch_platform_compose(
     env_lines: &[(&str, String)],
     remove_only: bool,
 ) -> Result<usize> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("读取平台 compose 失败: {}", path.display()))?;
+    let content = fs::read_to_string(path).with_context(|| {
+        t!(
+            "pkg_registry.env.read_platform_compose_failed",
+            path = path.display()
+        )
+    })?;
     if remove_only {
-        fs::write(path, remove_marked_blocks_restore(&content))
-            .with_context(|| format!("写入平台 compose 失败: {}", path.display()))?;
+        fs::write(path, remove_marked_blocks_restore(&content)).with_context(|| {
+            t!(
+                "pkg_registry.env.write_platform_compose_failed",
+                path = path.display()
+            )
+        })?;
         return Ok(0);
     }
     let cleaned = remove_marked_blocks_restore(&content);
@@ -353,7 +406,12 @@ fn patch_platform_compose(
     let rcoder_idx = lines
         .iter()
         .position(|l| l.trim_end() == "  rcoder:")
-        .with_context(|| format!("未在 {} 中找到 `  rcoder:` 服务", path.display()))?;
+        .with_context(|| {
+            t!(
+                "pkg_registry.env.rcoder_service_not_found",
+                path = path.display()
+            )
+        })?;
     let mut env_idx: Option<usize> = None;
     for (idx, line) in lines.iter().enumerate().skip(rcoder_idx + 1) {
         // 遇到下一个顶层服务（2 空格缩进的 key）就停止
@@ -366,9 +424,9 @@ fn patch_platform_compose(
         }
     }
     let env_idx = env_idx.with_context(|| {
-        format!(
-            "未在 {} 的 rcoder 服务中找到 `    environment:` 段",
-            path.display()
+        t!(
+            "pkg_registry.env.rcoder_environment_not_found",
+            path = path.display()
         )
     })?;
     let managed_keys = superseded_keys(env_lines);
@@ -410,7 +468,10 @@ fn patch_platform_compose(
     for (k, v) in env_lines {
         if v.contains('\n') || v.contains(' ') {
             // compose 列表值含空格/换行需引号；私服地址不应出现，防御性拒绝
-            bail!("env 值包含空格或换行，拒绝写入 compose: {k}");
+            bail!(
+                "{}",
+                t!("pkg_registry.env.env_value_has_whitespace", key = k)
+            );
         }
     }
     let had_trailing_newline = cleaned.ends_with('\n');
@@ -438,7 +499,12 @@ fn patch_platform_compose(
     if !had_trailing_newline && out.ends_with('\n') {
         out.pop();
     }
-    fs::write(path, out).with_context(|| format!("写入平台 compose 失败: {}", path.display()))?;
+    fs::write(path, out).with_context(|| {
+        t!(
+            "pkg_registry.env.write_platform_compose_failed",
+            path = path.display()
+        )
+    })?;
     Ok(1)
 }
 
@@ -448,7 +514,10 @@ fn valid_http_url(value: &str, label: &str) -> Result<()> {
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
         || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
     {
-        bail!("{label} 必须是 http:// 或 https:// 开头的 URL 且不含空白: {value}");
+        bail!(
+            "{}",
+            t!("pkg_registry.env.invalid_url", label = label, value = value)
+        );
     }
     let rest = trimmed
         .strip_prefix("https://")
@@ -456,17 +525,45 @@ fn valid_http_url(value: &str, label: &str) -> Result<()> {
         .unwrap_or("");
     let hostport = rest.split('/').next().unwrap_or("");
     if hostport.is_empty() {
-        bail!("{label} 缺少主机名: {value}");
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.env.url_missing_host",
+                label = label,
+                value = value
+            )
+        );
     }
     if let Some(ipv6) = hostport.strip_prefix('[') {
         let Some(end) = ipv6.find(']') else {
-            bail!("{label} IPv6 主机名缺少 ]: {value}");
+            bail!(
+                "{}",
+                t!(
+                    "pkg_registry.env.url_ipv6_missing_bracket",
+                    label = label,
+                    value = value
+                )
+            );
         };
         if ipv6[..end].is_empty() {
-            bail!("{label} 缺少主机名: {value}");
+            bail!(
+                "{}",
+                t!(
+                    "pkg_registry.env.url_missing_host",
+                    label = label,
+                    value = value
+                )
+            );
         }
     } else if hostport.split(':').next().unwrap_or("").is_empty() {
-        bail!("{label} 缺少主机名: {value}");
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.env.url_missing_host",
+                label = label,
+                value = value
+            )
+        );
     }
     Ok(())
 }
@@ -554,7 +651,7 @@ pub fn run_env(
     rcoder_config_arg: Option<&Path>,
 ) -> Result<()> {
     if [apply, remove, status].iter().filter(|x| **x).count() > 1 {
-        bail!("--apply / --remove / --status 只能选一个");
+        bail!("{}", t!("pkg_registry.env.only_one_action"));
     }
     let do_apply = apply;
     let do_remove = remove;
@@ -562,7 +659,13 @@ pub fn run_env(
 
     let platform_dir = platform_dir.to_path_buf();
     if !platform_dir.is_dir() {
-        bail!("平台部署目录不存在: {}", platform_dir.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.env.platform_dir_not_found",
+                path = platform_dir.display()
+            )
+        );
     }
     let env_path = platform_dir.join(".env");
     let rcoder_cfg = resolve_rcoder_config(&platform_dir, rcoder_config_arg)?;
@@ -572,15 +675,30 @@ pub fn run_env(
         if env_path.is_file() {
             let content = fs::read_to_string(&env_path)?;
             fs::write(&env_path, remove_marked_blocks(&content))?;
-            println!("已移除包私服接入配置: {}", env_path.display());
+            println!(
+                "{}",
+                t!("pkg_registry.env.removed_config", path = env_path.display())
+            );
         }
         patch_rcoder_config(&rcoder_cfg, &[], true)?;
-        println!("已移除包私服接入配置: {}", rcoder_cfg.display());
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.env.removed_config",
+                path = rcoder_cfg.display()
+            )
+        );
         for compose_path in &compose_paths {
             patch_platform_compose(compose_path, &[], true)?;
-            println!("已移除包私服接入配置: {}", compose_path.display());
+            println!(
+                "{}",
+                t!(
+                    "pkg_registry.env.removed_config",
+                    path = compose_path.display()
+                )
+            );
         }
-        println!("请重启 rcoder 容器使配置生效（或执行 nuwax-cli docker-service restart）");
+        println!("{}", t!("pkg_registry.env.restart_rcoder_hint_remove"));
         return Ok(());
     }
 
@@ -588,13 +706,19 @@ pub fn run_env(
     let reg_env = reg.env_path();
     if !reg_env.is_file() {
         bail!(
-            "未找到私服配置 {}。请先执行: nuwax-cli pkg-registry install --package <软件包>",
-            reg_env.display()
+            "{}",
+            t!(
+                "pkg_registry.env.registry_config_not_found",
+                path = reg_env.display()
+            )
         );
     }
     let mode = env_value(&reg_env, "REGISTRY_MODE").unwrap_or_else(|| "offline".to_string());
     if mode != "online" && mode != "offline" {
-        bail!("私服配置 REGISTRY_MODE 非法: {mode}");
+        bail!(
+            "{}",
+            t!("pkg_registry.env.invalid_registry_mode", mode = mode)
+        );
     }
     let npm_port: u16 = env_value(&reg_env, "VERDACCIO_PORT")
         .and_then(|v| v.parse().ok())
@@ -619,29 +743,53 @@ pub fn run_env(
             })
             .sum();
         println!(
-            "包私服平台接入状态 (platform-dir={}):",
-            platform_dir.display()
+            "{}",
+            t!(
+                "pkg_registry.env.status_title",
+                path = platform_dir.display()
+            )
         );
-        println!("  私服模式: {mode}  npm端口: {npm_port}  PyPI端口: {pypi_port}");
-        println!("  rcoder 配置: {}", rcoder_cfg.display());
         println!(
-            "  Compose 文件: {}",
-            compose_paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{}",
+            t!(
+                "pkg_registry.env.status_mode",
+                mode = mode,
+                npm_port = npm_port,
+                pypi_port = pypi_port
+            )
+        );
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.env.status_rcoder_config",
+                path = rcoder_cfg.display()
+            )
+        );
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.env.status_compose_files",
+                files = compose_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         );
         if stored_host.is_empty() && env_value(&env_path, "PACKAGES_REGISTRY_NPM_URL").is_none() {
-            println!("  平台接入: 未接入（执行 nuwax-cli pkg-registry env --apply）");
+            println!("{}", t!("pkg_registry.env.status_not_integrated"));
         } else {
             println!(
-                "  平台接入: {}, host={stored_host}",
-                if enabled == "true" {
-                    "已启用"
-                } else {
-                    "已关闭"
-                }
+                "{}",
+                t!(
+                    "pkg_registry.env.status_integration",
+                    state = if enabled == "true" {
+                        t!("pkg_registry.env.state_enabled")
+                    } else {
+                        t!("pkg_registry.env.state_disabled")
+                    },
+                    host = stored_host
+                )
             );
             let stored_npm = env_value(&env_path, "PACKAGES_REGISTRY_NPM_URL")
                 .filter(|s| !s.is_empty())
@@ -654,10 +802,19 @@ pub fn run_env(
             if let Some(ca) =
                 env_value(&env_path, "PACKAGES_REGISTRY_CA_CERT_PATH").filter(|s| !s.is_empty())
             {
-                println!("  CA 证书: {ca}");
+                println!("{}", t!("pkg_registry.env.status_ca_cert", path = ca));
             }
-            println!("  rcoder config.yml 注入块: {cfg_blocks}");
-            println!("  Compose rcoder 注入块: {compose_blocks}");
+            println!(
+                "{}",
+                t!("pkg_registry.env.status_rcoder_blocks", count = cfg_blocks)
+            );
+            println!(
+                "{}",
+                t!(
+                    "pkg_registry.env.status_compose_blocks",
+                    count = compose_blocks
+                )
+            );
         }
         return Ok(());
     }
@@ -670,16 +827,14 @@ pub fn run_env(
             Some(h) => h.to_string(),
             None => match existing_host.as_deref().filter(|h| !h.is_empty()) {
                 Some(h) => h.to_string(),
-                None => detect_host_ip().context(
-                    "无法自动探测宿主机 IP，请显式传入 --host <平台容器可访问的宿主机IP或域名>",
-                )?,
+                None => detect_host_ip().context(t!("pkg_registry.env.host_detect_failed"))?,
             },
         }
     } else {
         existing_host.clone().unwrap_or_default()
     };
     if !host.is_empty() && !valid_host(&host) {
-        bail!("host 含非法字符: {host}");
+        bail!("{}", t!("pkg_registry.env.invalid_host", host = host));
     }
     let legacy_npm = format!("http://{host}:{npm_port}");
     let legacy_pypi = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
@@ -700,7 +855,7 @@ pub fn run_env(
     if let Some(ca) = ca_cert_path
         && (ca.trim().is_empty() || ca.chars().any(|c| c.is_whitespace() || c.is_control()))
     {
-        bail!("--ca-cert-path 不能为空且不能包含空白/换行: {ca:?}");
+        bail!("{}", t!("pkg_registry.env.invalid_ca_cert_path", path = ca));
     }
 
     let env_lines = build_env_lines_for(&npm_url, &pypi_url, &mode, ca_cert_path);
@@ -726,29 +881,57 @@ pub fn run_env(
         compose_blocks += patch_platform_compose(compose_path, &env_lines, false)?;
     }
 
-    println!("✅ 已把包私服接入平台配置:");
+    println!("{}", t!("pkg_registry.env.applied_title"));
     println!("  platform-dir: {}", platform_dir.display());
-    println!("  rcoder 配置: {} ({cfg_blocks} 处)", rcoder_cfg.display());
     println!(
-        "  Compose 文件: {} ({compose_blocks} 处)",
-        compose_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        "{}",
+        t!(
+            "pkg_registry.env.applied_rcoder_config",
+            path = rcoder_cfg.display(),
+            count = cfg_blocks
+        )
     );
-    println!("  模式: {mode}  访问地址: {npm_url} (npm) / {pypi_url} (PyPI)");
+    println!(
+        "{}",
+        t!(
+            "pkg_registry.env.applied_compose_files",
+            files = compose_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            count = compose_blocks
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "pkg_registry.env.applied_mode_urls",
+            mode = mode,
+            npm_url = npm_url,
+            pypi_url = pypi_url
+        )
+    );
     if let Some(ca) = ca_cert_path.filter(|s| !s.trim().is_empty()) {
-        println!("  CA 证书路径（平台/沙箱容器内）: {}", ca.trim());
+        println!(
+            "{}",
+            t!("pkg_registry.env.applied_ca_cert", path = ca.trim())
+        );
     }
     println!(
-        "  已更新文件: {} (env/配置), {}",
-        env_path.display(),
-        rcoder_cfg.display()
+        "{}",
+        t!(
+            "pkg_registry.env.applied_files",
+            env = env_path.display(),
+            rcoder = rcoder_cfg.display()
+        )
     );
     println!(
-        "  下一步请重启 rcoder 使配置生效: cd {} && docker compose up -d rcoder",
-        platform_dir.display()
+        "{}",
+        t!(
+            "pkg_registry.env.applied_next_step",
+            dir = platform_dir.display()
+        )
     );
     Ok(())
 }

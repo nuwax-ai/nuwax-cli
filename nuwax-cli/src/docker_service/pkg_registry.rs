@@ -6,6 +6,7 @@
 use anyhow::{Context, Result, bail};
 use client_core::constants::pkg_registry as consts;
 use client_core::container::{DockerManager, ServiceInfo};
+use rust_i18n::t;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
@@ -27,7 +28,7 @@ impl PkgRegistry {
         let env = root.join(consts::ENV_FILE_NAME);
         let manager =
             DockerManager::with_project(compose, env, Some(consts::PROJECT_NAME.to_string()))
-                .context("初始化私服 compose 管理器失败")?;
+                .context(t!("pkg_registry.compose.init_manager_failed"))?;
         Ok(Self { root, manager })
     }
 
@@ -78,14 +79,20 @@ impl PkgRegistry {
     pub fn ensure_installed(&self) -> Result<()> {
         if !self.compose_path().is_file() {
             bail!(
-                "包私服尚未安装: 缺少 {}\n  请先执行: nuwax-cli pkg-registry install --bundle <path>",
-                self.compose_path().display()
+                "{}",
+                t!(
+                    "pkg_registry.compose.not_installed",
+                    path = self.compose_path().display()
+                )
             );
         }
         if !self.env_path().is_file() {
             bail!(
-                "包私服配置缺失: 缺少 {}\n  请先执行: nuwax-cli pkg-registry install --bundle <path>",
-                self.env_path().display()
+                "{}",
+                t!(
+                    "pkg_registry.compose.config_missing",
+                    path = self.env_path().display()
+                )
             );
         }
         Ok(())
@@ -93,12 +100,18 @@ impl PkgRegistry {
 
     /// 启动私服服务（verdaccio + devpi，可选 pingap 入口）
     pub async fn up(&self) -> Result<()> {
-        info!("启动包私服 (project={}) ...", consts::PROJECT_NAME);
+        info!(
+            "{}",
+            t!(
+                "pkg_registry.compose.starting",
+                project = consts::PROJECT_NAME
+            )
+        );
         let services = self.service_names();
         self.manager
             .up_services(&services, false)
             .await
-            .context("启动包私服失败")
+            .context(t!("pkg_registry.compose.start_failed"))
     }
 
     /// 停止并移除私服容器（含 profile=ingress 下的 pingap，保留数据卷目录）
@@ -106,7 +119,7 @@ impl PkgRegistry {
         self.manager
             .stop_services_with_profiles(&["ingress"])
             .await
-            .context("停止包私服失败")
+            .context(t!("pkg_registry.compose.stop_failed"))
     }
 
     /// 重启私服服务（含 profile=ingress 下已运行的 pingap）
@@ -114,7 +127,7 @@ impl PkgRegistry {
         self.manager
             .restart_services_with_profiles(&["ingress"])
             .await
-            .context("重启包私服失败")
+            .context(t!("pkg_registry.compose.restart_failed"))
     }
 
     /// 等待服务容器变为 healthy（默认 compose 中容器名固定；启用 ingress 时含 pingap）
@@ -147,8 +160,11 @@ impl PkgRegistry {
             }
             if std::time::Instant::now() >= deadline {
                 bail!(
-                    "等待包私服健康检查超时（{}s）。排查: docker logs packages-registry-devpi / packages-registry-verdaccio / packages-registry-pingap",
-                    timeout_secs
+                    "{}",
+                    t!(
+                        "pkg_registry.compose.health_timeout",
+                        timeout = timeout_secs
+                    )
                 );
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -160,14 +176,16 @@ impl PkgRegistry {
         self.manager
             .get_services_status()
             .await
-            .context("查询包私服状态失败")
+            .context(t!("pkg_registry.compose.status_failed"))
     }
 
     /// `docker load` 一个镜像 tar
     pub async fn load_image_tar(&self, tar: &Path) -> Result<String> {
-        self.manager
-            .load_image(tar)
-            .await
-            .with_context(|| format!("载入镜像失败: {}", tar.display()))
+        self.manager.load_image(tar).await.with_context(|| {
+            t!(
+                "pkg_registry.compose.load_image_failed",
+                path = tar.display()
+            )
+        })
     }
 }

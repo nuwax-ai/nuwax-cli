@@ -18,6 +18,7 @@
 //! - **私有包保护**：合并旧 data 时保留 `@nuwax/*`，不被预置包覆盖。
 
 use anyhow::{Context, Result, bail};
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
@@ -109,31 +110,56 @@ pub fn sidecar_sha256_path(bundle: &Path) -> PathBuf {
 /// 校验 bundle 的 sha256 旁路文件。成功返回实际哈希。
 pub fn verify_sha256(bundle: &Path) -> Result<String> {
     if !bundle.is_file() {
-        bail!("bundle 不存在: {}", bundle.display());
+        bail!(
+            "{}",
+            t!("pkg_registry.bundle.not_found", path = bundle.display())
+        );
     }
     let sidecar = sidecar_sha256_path(bundle);
     if !sidecar.is_file() {
         bail!(
-            "缺少 sha256 校验文件: {}\n  （应与 bundle 同目录、同名加 .sha256 后缀）",
-            sidecar.display()
+            "{}",
+            t!(
+                "pkg_registry.bundle.sha256_sidecar_missing",
+                path = sidecar.display()
+            )
         );
     }
-    let content = fs::read_to_string(&sidecar)
-        .with_context(|| format!("读取 sha256 文件失败: {}", sidecar.display()))?;
+    let content = fs::read_to_string(&sidecar).with_context(|| {
+        t!(
+            "pkg_registry.bundle.sha256_read_failed",
+            path = sidecar.display()
+        )
+    })?;
     let expected = content
         .split_whitespace()
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
     if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("sha256 文件格式非法: {}", sidecar.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.bundle.sha256_invalid",
+                path = sidecar.display()
+            )
+        );
     }
-    let actual = client_core::backup_release::file_hash(bundle)
-        .with_context(|| format!("计算 sha256 失败: {}", bundle.display()))?;
+    let actual = client_core::backup_release::file_hash(bundle).with_context(|| {
+        t!(
+            "pkg_registry.bundle.sha256_compute_failed",
+            path = bundle.display()
+        )
+    })?;
     if actual != expected {
         bail!(
-            "bundle 校验失败: sha256 不匹配\n  期望: {expected}\n  实际: {actual}\n  文件: {}",
-            bundle.display()
+            "{}",
+            t!(
+                "pkg_registry.bundle.sha256_mismatch",
+                expected = expected,
+                actual = actual,
+                path = bundle.display()
+            )
         );
     }
     Ok(actual)
@@ -157,8 +183,8 @@ fn normalize_relative(path: &Path) -> Result<PathBuf> {
 
 /// 从归档中读取 `manifest.json`（不依赖任何旁路文件）。
 pub fn read_manifest_from_archive(bundle: &Path) -> Result<BundleManifest> {
-    let file =
-        File::open(bundle).with_context(|| format!("无法打开 bundle: {}", bundle.display()))?;
+    let file = File::open(bundle)
+        .with_context(|| t!("pkg_registry.bundle.open_failed", path = bundle.display()))?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     for entry in archive.entries()? {
@@ -169,26 +195,40 @@ pub fn read_manifest_from_archive(bundle: &Path) -> Result<BundleManifest> {
         if rel.as_os_str() == "manifest.json" {
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
-            let manifest: BundleManifest =
-                serde_json::from_slice(&buf).context("bundle 内 manifest.json 解析失败")?;
+            let manifest: BundleManifest = serde_json::from_slice(&buf)
+                .context(t!("pkg_registry.bundle.manifest_parse_failed"))?;
             if manifest.schema_version != BUNDLE_SCHEMA_VERSION {
                 bail!(
-                    "不支持的 manifest schema_version={}（当前仅支持 {}）",
-                    manifest.schema_version,
-                    BUNDLE_SCHEMA_VERSION
+                    "{}",
+                    t!(
+                        "pkg_registry.bundle.unsupported_schema",
+                        found = manifest.schema_version,
+                        supported = BUNDLE_SCHEMA_VERSION
+                    )
                 );
             }
             return Ok(manifest);
         }
     }
-    bail!("bundle 内缺少 manifest.json: {}", bundle.display())
+    bail!(
+        "{}",
+        t!(
+            "pkg_registry.bundle.manifest_missing",
+            path = bundle.display()
+        )
+    )
 }
 
 /// 解包 bundle 到目标目录（**保留文件 mode**；拒绝链接/特殊文件）。
 pub fn extract_bundle(bundle: &Path, dest: &Path) -> Result<()> {
-    fs::create_dir_all(dest).with_context(|| format!("创建暂存目录失败: {}", dest.display()))?;
-    let file =
-        File::open(bundle).with_context(|| format!("无法打开 bundle: {}", bundle.display()))?;
+    fs::create_dir_all(dest).with_context(|| {
+        t!(
+            "pkg_registry.bundle.create_staging_failed",
+            path = dest.display()
+        )
+    })?;
+    let file = File::open(bundle)
+        .with_context(|| t!("pkg_registry.bundle.open_failed", path = bundle.display()))?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
 
@@ -203,7 +243,13 @@ pub fn extract_bundle(bundle: &Path, dest: &Path) -> Result<()> {
         }
         let kind = entry.header().entry_type();
         if kind.is_symlink() || kind.is_hard_link() {
-            bail!("bundle 内不允许链接文件: {}", path.display());
+            bail!(
+                "{}",
+                t!(
+                    "pkg_registry.bundle.link_not_allowed",
+                    path = path.display()
+                )
+            );
         }
         let out_path = dest.join(&rel);
         if kind.is_dir() {
@@ -211,23 +257,36 @@ pub fn extract_bundle(bundle: &Path, dest: &Path) -> Result<()> {
             continue;
         }
         if !kind.is_file() {
-            bail!("bundle 内不允许特殊文件: {}", path.display());
+            bail!(
+                "{}",
+                t!(
+                    "pkg_registry.bundle.special_file_not_allowed",
+                    path = path.display()
+                )
+            );
         }
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mode = entry.header().mode().unwrap_or(0o644);
-        let mut out = File::create(&out_path)
-            .with_context(|| format!("创建文件失败: {}", out_path.display()))?;
+        let mut out = File::create(&out_path).with_context(|| {
+            t!(
+                "pkg_registry.bundle.create_file_failed",
+                path = out_path.display()
+            )
+        })?;
         std::io::copy(&mut entry, &mut out)?;
         drop(out);
         set_mode(&out_path, mode)?;
         file_count += 1;
     }
     info!(
-        "bundle 解包完成: {} 个文件 -> {}",
-        file_count,
-        dest.display()
+        "{}",
+        t!(
+            "pkg_registry.bundle.extract_done",
+            count = file_count,
+            path = dest.display()
+        )
     );
     Ok(())
 }
@@ -239,8 +298,8 @@ pub fn check_data_integrity(data_dir: &Path) -> Result<DataCounts> {
         let p = devpi.join(name);
         if !p.is_file() {
             bail!(
-                "devpi 数据不完整: 缺少 {}（devpi 启动必需文件）",
-                p.display()
+                "{}",
+                t!("pkg_registry.bundle.devpi_missing_file", path = p.display())
             );
         }
     }
@@ -248,11 +307,23 @@ pub fn check_data_integrity(data_dir: &Path) -> Result<DataCounts> {
     // 缺失属于合法空缓存状态，按 0 个文件处理，不应误报数据不完整。
     let files_dir = devpi.join("+files");
     if files_dir.exists() && !files_dir.is_dir() {
-        bail!("devpi 数据不完整: {} 不是目录", files_dir.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.bundle.devpi_plusfiles_not_dir",
+                path = files_dir.display()
+            )
+        );
     }
     let verd = data_dir.join("verdaccio").join("data");
     if !verd.is_dir() {
-        bail!("verdaccio 数据不完整: 缺少目录 {}", verd.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.bundle.verdaccio_missing_dir",
+                path = verd.display()
+            )
+        );
     }
 
     let mut counts = DataCounts {
@@ -335,23 +406,39 @@ fn count_npm_packages(data: &Path) -> Result<usize> {
 /// macOS/OrbStack 的文件共享层可能短时间内仍把路径解析到旧 inode，
 /// 导致新容器看不到新数据（表现为包里还是旧缓存）。
 pub fn swap_dir_children(target: &Path, staged: &Path, backup: &Path) -> Result<()> {
-    fs::create_dir_all(target)
-        .with_context(|| format!("创建目标目录失败: {}", target.display()))?;
-    fs::create_dir_all(backup)
-        .with_context(|| format!("创建备份目录失败: {}", backup.display()))?;
+    fs::create_dir_all(target).with_context(|| {
+        t!(
+            "pkg_registry.bundle.create_target_failed",
+            path = target.display()
+        )
+    })?;
+    fs::create_dir_all(backup).with_context(|| {
+        t!(
+            "pkg_registry.bundle.create_backup_failed",
+            path = backup.display()
+        )
+    })?;
 
     // 1. 旧子项 → backup
     for entry in fs::read_dir(target)? {
         let entry = entry?;
-        fs::rename(entry.path(), backup.join(entry.file_name()))
-            .with_context(|| format!("备份旧数据项失败: {}", entry.path().display()))?;
+        fs::rename(entry.path(), backup.join(entry.file_name())).with_context(|| {
+            t!(
+                "pkg_registry.bundle.backup_item_failed",
+                path = entry.path().display()
+            )
+        })?;
     }
     // 2. staged 子项 → target
     if staged.is_dir() {
         for entry in fs::read_dir(staged)? {
             let entry = entry?;
-            fs::rename(entry.path(), target.join(entry.file_name()))
-                .with_context(|| format!("写入新数据项失败: {}", entry.path().display()))?;
+            fs::rename(entry.path(), target.join(entry.file_name())).with_context(|| {
+                t!(
+                    "pkg_registry.bundle.write_item_failed",
+                    path = entry.path().display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -370,14 +457,22 @@ pub fn restore_dir_children(target: &Path, backup: &Path) -> Result<()> {
             }
         }
     } else {
-        fs::create_dir_all(target)
-            .with_context(|| format!("创建目标目录失败: {}", target.display()))?;
+        fs::create_dir_all(target).with_context(|| {
+            t!(
+                "pkg_registry.bundle.create_target_failed",
+                path = target.display()
+            )
+        })?;
     }
     if backup.is_dir() {
         for entry in fs::read_dir(backup)? {
             let entry = entry?;
-            fs::rename(entry.path(), target.join(entry.file_name()))
-                .with_context(|| format!("恢复备份项失败: {}", entry.path().display()))?;
+            fs::rename(entry.path(), target.join(entry.file_name())).with_context(|| {
+                t!(
+                    "pkg_registry.bundle.restore_item_failed",
+                    path = entry.path().display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -442,18 +537,18 @@ fn collect_unwritable_dirs(dir: &Path, depth: usize, denied: &mut Vec<PathBuf>) 
 }
 
 fn permission_denied_error(action: &str, denied: &[PathBuf]) -> anyhow::Error {
-    let mut msg =
-        format!("无权限{action}：以下目录对当前用户不可写（由私服容器以 root 身份写出）\n");
+    let mut msg = t!(
+        "pkg_registry.bundle.permission_denied_head",
+        action = action
+    )
+    .to_string();
     for p in denied {
         msg.push_str(&format!("  {}\n", p.display()));
     }
     if denied.len() >= MAX_DENIED_REPORT {
-        msg.push_str("  ……（仅列出前几项）\n");
+        msg.push_str(&t!("pkg_registry.bundle.permission_denied_more"));
     }
-    msg.push_str(
-        "  请改用: sudo nuwax-cli pkg-registry <子命令> ...\n  \
-         （本命令不会自动提权。权限预检在停止服务之前完成：私服未被停止，数据未改动）",
-    );
+    msg.push_str(&t!("pkg_registry.bundle.permission_denied_hint"));
     anyhow::anyhow!(msg)
 }
 
@@ -472,7 +567,10 @@ pub fn ensure_data_replaceable(data_dir: &Path) -> Result<()> {
     if denied.is_empty() {
         Ok(())
     } else {
-        Err(permission_denied_error("替换数据", &denied))
+        Err(permission_denied_error(
+            &t!("pkg_registry.bundle.action_replace"),
+            &denied,
+        ))
     }
 }
 
@@ -486,13 +584,21 @@ pub fn ensure_tree_removable(root: &Path) -> Result<()> {
     if denied.is_empty() {
         Ok(())
     } else {
-        Err(permission_denied_error("删除数据目录", &denied))
+        Err(permission_denied_error(
+            &t!("pkg_registry.bundle.action_remove"),
+            &denied,
+        ))
     }
 }
 
 /// 递归复制目录（保留文件权限 —— `fs::copy` 在 unix 上会复制 mode）。
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst).with_context(|| format!("创建目录失败: {}", dst.display()))?;
+    fs::create_dir_all(dst).with_context(|| {
+        t!(
+            "pkg_registry.bundle.create_dir_failed",
+            path = dst.display()
+        )
+    })?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -501,10 +607,18 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if ty.is_dir() {
             copy_dir_recursive(&from, &to)?;
         } else if ty.is_file() {
-            fs::copy(&from, &to)
-                .with_context(|| format!("复制失败: {} -> {}", from.display(), to.display()))?;
+            fs::copy(&from, &to).with_context(|| {
+                t!(
+                    "pkg_registry.bundle.copy_failed",
+                    from = from.display(),
+                    to = to.display()
+                )
+            })?;
         } else if ty.is_symlink() {
-            warn!("跳过符号链接: {}", from.display());
+            warn!(
+                "{}",
+                t!("pkg_registry.bundle.skip_symlink", path = from.display())
+            );
         }
     }
     Ok(())
@@ -545,7 +659,7 @@ pub fn merge_private_packages(
 /// 保留客户已修改的文件：`.env.offline`（端口/密码）与 `config/verdaccio/htpasswd`（发布账号）。
 pub fn copy_src_tree(src: &Path, root: &Path) -> Result<Vec<String>> {
     if !src.is_dir() {
-        bail!("bundle 缺少 src/ 目录");
+        bail!("{}", t!("pkg_registry.bundle.src_missing"));
     }
     let mut written = Vec::new();
     copy_src_entries(src, root, &mut written, "")?;
@@ -579,14 +693,25 @@ fn copy_src_entries(
         } else if ty.is_file() {
             // 保留客户已改过的离线配置（端口/密码）与私有包发布账号
             if (rel == ".env.offline" || rel == "config/verdaccio/htpasswd") && to.exists() {
-                warn!("保留已有配置（不覆盖）: {}", to.display());
+                warn!(
+                    "{}",
+                    t!(
+                        "pkg_registry.bundle.keep_existing_config",
+                        path = to.display()
+                    )
+                );
                 continue;
             }
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&from, &to)
-                .with_context(|| format!("写入失败: {} -> {}", from.display(), to.display()))?;
+            fs::copy(&from, &to).with_context(|| {
+                t!(
+                    "pkg_registry.bundle.write_failed",
+                    from = from.display(),
+                    to = to.display()
+                )
+            })?;
             written.push(to.display().to_string());
         }
     }
@@ -609,12 +734,22 @@ pub fn export_data_package(
     arch: &str,
 ) -> Result<PathBuf> {
     if !data_dir.is_dir() {
-        bail!("数据目录不存在: {}", data_dir.display());
+        bail!(
+            "{}",
+            t!(
+                "pkg_registry.bundle.data_dir_missing",
+                path = data_dir.display()
+            )
+        );
     }
     let counts = check_data_integrity(data_dir)?;
 
-    fs::create_dir_all(out_dir)
-        .with_context(|| format!("创建输出目录失败: {}", out_dir.display()))?;
+    fs::create_dir_all(out_dir).with_context(|| {
+        t!(
+            "pkg_registry.bundle.create_out_dir_failed",
+            path = out_dir.display()
+        )
+    })?;
 
     let manifest = BundleManifest {
         schema_version: BUNDLE_SCHEMA_VERSION,
@@ -631,15 +766,20 @@ pub fn export_data_package(
             pypi: counts.devpi_files as u32,
         },
     };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).context("序列化 manifest 失败")?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .context(t!("pkg_registry.bundle.serialize_manifest_failed"))?;
 
     let base = format!("packages-registry-data-{data_rev}-{arch}");
     let pkg_path = out_dir.join(format!("{base}.tar.gz"));
     let tmp = out_dir.join(format!(".{base}.tar.gz.tmp"));
 
     {
-        let file =
-            File::create(&tmp).with_context(|| format!("创建临时包失败: {}", tmp.display()))?;
+        let file = File::create(&tmp).with_context(|| {
+            t!(
+                "pkg_registry.bundle.create_tmp_pkg_failed",
+                path = tmp.display()
+            )
+        })?;
         let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut builder = tar::Builder::new(enc);
 
@@ -656,22 +796,22 @@ pub fn export_data_package(
         header.set_cksum();
         builder
             .append_data(&mut header, "manifest.json", manifest_bytes.as_slice())
-            .context("写入 manifest.json 失败")?;
+            .context(t!("pkg_registry.bundle.write_manifest_failed"))?;
 
         // data/（append_dir_all 保留每个文件的 mode）
         builder.append_dir_all("data", data_dir).with_context(|| {
-            format!(
-                "打包数据目录失败: {}（数据可能由容器以 root 写出，请用 sudo 运行）",
-                data_dir.display()
+            t!(
+                "pkg_registry.bundle.pack_data_failed",
+                path = data_dir.display()
             )
         })?;
         builder
             .into_inner()
-            .context("写 tar 失败")?
+            .context(t!("pkg_registry.bundle.write_tar_failed"))?
             .finish()
-            .context("压缩收尾失败")?;
+            .context(t!("pkg_registry.bundle.finish_gzip_failed"))?;
     }
-    fs::rename(&tmp, &pkg_path).context("写入数据包失败")?;
+    fs::rename(&tmp, &pkg_path).context(t!("pkg_registry.bundle.write_pkg_failed"))?;
 
     let digest = client_core::backup_release::file_hash(&pkg_path)?;
     fs::write(
@@ -1000,8 +1140,8 @@ mod tests {
         assert!(err.contains("+files"), "应指出不可写的目录: {err}");
         assert!(err.contains("sudo"), "应提示改用 sudo: {err}");
         assert!(
-            err.contains("私服未被停止"),
-            "应说明预检在停止服务之前完成: {err}"
+            err.contains("was not stopped"),
+            "should state that the check ran before stopping: {err}"
         );
         assert_eq!(probe_files_left(&plus_files), 0);
         let _ = fs::remove_dir_all(&tmp);
@@ -1098,5 +1238,44 @@ mod tests {
             b"NEW_CFG"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use rust_i18n::t;
+
+    /// pkg-registry 模块用到的每个文案 key 在三种语言里都必须有文案。
+    /// 缺文案时 `t!` 会把 key 原样返回，用户就会在终端里看到 "pkg_registry.xxx"——编译期发现不了。
+    #[test]
+    fn every_pkg_registry_key_has_text_in_all_locales() {
+        let sources = [
+            include_str!("../commands/pkg_registry.rs"),
+            include_str!("../commands/pkg_registry_env.rs"),
+            include_str!("../docker_service/pkg_registry.rs"),
+            include_str!("pkg_registry_bundle.rs"),
+        ];
+        let mut keys = Vec::new();
+        for src in sources {
+            // 只看正式代码；测试代码里也有 "pkg_registry.…" 字样
+            let code = src.split("\n#[cfg(test)]\n").next().unwrap_or("");
+            for part in code.split("\"pkg_registry.").skip(1) {
+                let end = part.find('"').unwrap_or(0);
+                keys.push(format!("pkg_registry.{}", &part[..end]));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        assert!(keys.len() > 200, "unexpectedly few keys: {}", keys.len());
+        let mut missing = Vec::new();
+        for key in &keys {
+            for locale in ["en", "zh-CN", "zh-TW"] {
+                let text = t!(key.as_str(), locale = locale);
+                if text.is_empty() || text == key.as_str() {
+                    missing.push(format!("{key} [{locale}]"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "missing translations: {missing:#?}");
     }
 }

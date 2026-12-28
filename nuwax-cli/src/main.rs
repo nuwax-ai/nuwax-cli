@@ -11,12 +11,66 @@ use nuwax_cli::{
     run_init, setup_logging,
 };
 use rust_i18n::set_locale;
+use std::borrow::Cow;
 use tracing::{error, info, warn};
 
-/// 检测并设置语言
-fn detect_and_set_language() {
-    // CLI logs and messages are intentionally fixed to English.
-    set_locale("en");
+/// 从原始命令行参数里找出 `--lang` 的取值（`--lang zh-CN` 与 `--lang=zh-CN` 都认）。
+fn requested_lang(args: &[String]) -> Option<String> {
+    for (i, arg) in args.iter().enumerate() {
+        let raw = if arg == "--lang" {
+            args.get(i + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--lang=")
+        };
+        if let Some(raw) = raw {
+            let raw = raw.trim();
+            if !raw.is_empty() {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 把用户给的语言名对应到有文案的语言；大小写与 `-` / `_` 的写法差异都接受。
+/// 返回 `None` 表示没有对应文案。
+fn resolve_locale<'a>(requested: &str, available: &'a [Cow<'static, str>]) -> Option<&'a str> {
+    let normalize = |s: &str| s.to_ascii_lowercase().replace(['-', '_'], "");
+    available
+        .iter()
+        .find(|l| l.as_ref() == requested)
+        .or_else(|| {
+            available
+                .iter()
+                .find(|l| normalize(l) == normalize(requested))
+        })
+        .map(Cow::as_ref)
+}
+
+/// 设置语言并返回不支持的 `--lang` 取值（供调用方在日志初始化后提示）。
+///
+/// 默认英文；`--lang en / zh-CN / zh-TW` 切换运行提示的语言。在解析参数之前从原始参数里预读，
+/// 这样 clap 的报错与运行提示保持同一种语言。
+fn detect_and_set_language() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let requested = match requested_lang(&args) {
+        Some(lang) => lang,
+        None => {
+            set_locale("en");
+            return None;
+        }
+    };
+    let available = available_locales!();
+    match resolve_locale(&requested, &available) {
+        Some(locale) => {
+            set_locale(locale);
+            None
+        }
+        None => {
+            set_locale("en");
+            Some(requested)
+        }
+    }
 }
 
 #[tokio::main]
@@ -27,8 +81,8 @@ async fn main() {
         .install_default()
         .expect("Failed to install rustls ring crypto provider");
 
-    // Set locale before parsing CLI args so clap help/metadata is also in English.
-    detect_and_set_language();
+    // 语言：默认英文，--lang 可切换；在解析参数之前设置，clap 的报错与运行提示才会一致。
+    let unsupported_lang = detect_and_set_language();
 
     // 解析命令行参数
     let cli = Cli::parse();
@@ -36,6 +90,11 @@ async fn main() {
     // 设置日志记录（日志走 stderr，stdout 留给数据输出）
     // 必须先于环境提示：否则下面提示里的 warn! 会因 tracing 订阅者尚未安装而被丢弃
     setup_logging(cli.verbose);
+
+    if let Some(lang) = unsupported_lang {
+        let supported = available_locales!().join(" / ");
+        warn!("Unsupported --lang \"{lang}\"; using English. Supported: {supported}");
+    }
 
     // 检测环境并显示提示
     let environment = Environment::from_env();
@@ -225,5 +284,48 @@ async fn main() {
             error = format_error_with_env(&e, app.docker_manager.get_env_file())
         );
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lang_flag_forms() {
+        assert_eq!(
+            requested_lang(&args(&["status", "--lang", "zh-CN"])).as_deref(),
+            Some("zh-CN")
+        );
+        assert_eq!(
+            requested_lang(&args(&["--lang=zh-TW", "status"])).as_deref(),
+            Some("zh-TW")
+        );
+        assert_eq!(requested_lang(&args(&["status"])), None);
+        // 空取值不算：继续往后找
+        assert_eq!(
+            requested_lang(&args(&["--lang=", "--lang", "en"])).as_deref(),
+            Some("en")
+        );
+    }
+
+    fn available() -> Vec<Cow<'static, str>> {
+        ["en", "zh-CN", "zh-TW"]
+            .iter()
+            .map(|s| Cow::Borrowed(*s))
+            .collect()
+    }
+
+    #[test]
+    fn locale_resolution_accepts_case_and_separator_variants() {
+        let available = available();
+        assert_eq!(resolve_locale("en", &available), Some("en"));
+        assert_eq!(resolve_locale("zh-cn", &available), Some("zh-CN"));
+        assert_eq!(resolve_locale("zh_TW", &available), Some("zh-TW"));
+        assert_eq!(resolve_locale("fr", &available), None);
     }
 }
