@@ -29,7 +29,12 @@ const ORIG_PREFIX: &str = "#@orig ";
 /// 匹配规则与托管键相同——原有行备份进 managed 块并注释掉（`env --remove` 时恢复）。
 /// 否则这些行会留在托管块外继续生效，或与托管块里的新键同时出现。
 /// - `PIP_TIMEOUT`：pip 不识别该变量，已由 `PIP_DEFAULT_TIMEOUT` 取代。
-const SUPERSEDED_KEYS: &[&str] = &["PIP_TIMEOUT"];
+const SUPERSEDED_KEYS: &[&str] = &[
+    "PIP_TIMEOUT",
+    // 统一入口元数据与直连 python-mirror 互斥，切换时要把另一侧的旧值接管并移除
+    "UV_PYTHON_INSTALL_MIRROR",
+    "UV_PYTHON_DOWNLOADS_JSON_URL",
+];
 
 /// environment 段内需要接管的原有行对应的键：本次要输出的托管键 + 已被取代的键。
 fn superseded_keys<'k>(env_lines: &[(&'k str, String)]) -> HashSet<&'k str> {
@@ -42,14 +47,20 @@ fn superseded_keys<'k>(env_lines: &[(&'k str, String)]) -> HashSet<&'k str> {
 
 /// 更新私服 `.env.offline` 中的单个键（不存在则追加），用于同步 `REGISTRY_PUBLIC_BASE_URL`。
 fn set_env_key(env_path: &Path, key: &str, value: &str) -> Result<()> {
-    let content = fs::read_to_string(env_path)
-        .with_context(|| format!("读取 {} 失败", env_path.display()))?;
-    let prefix = format!("{key}=");
+    let content = fs::read_to_string(env_path).with_context(|| {
+        t!(
+            "pkg_registry.cmd.read_env_failed",
+            path = env_path.display()
+        )
+    })?;
+    let key = key.trim();
     let mut out = String::with_capacity(content.len() + key.len() + value.len() + 2);
     let mut replaced = false;
     for line in content.lines() {
-        if !replaced && line.starts_with(&prefix) {
-            out.push_str(&prefix);
+        let line_key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+        if !replaced && line_key == key {
+            out.push_str(key);
+            out.push('=');
             out.push_str(value);
             replaced = true;
         } else {
@@ -58,11 +69,17 @@ fn set_env_key(env_path: &Path, key: &str, value: &str) -> Result<()> {
         out.push('\n');
     }
     if !replaced {
-        out.push_str(&prefix);
+        out.push_str(key);
+        out.push('=');
         out.push_str(value);
         out.push('\n');
     }
-    fs::write(env_path, out).with_context(|| format!("写入 {} 失败", env_path.display()))?;
+    fs::write(env_path, out).with_context(|| {
+        t!(
+            "pkg_registry.cmd.write_env_failed",
+            path = env_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -894,13 +911,20 @@ pub fn run_env(
     let entry_port = reg.registry_entry_port();
     let legacy_npm = format!("http://{host}:{npm_port}");
     let legacy_pypi = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
+    let unified_npm = format!("http://{host}:{entry_port}/npm/");
     let unified_pypi = format!("http://{host}:{entry_port}/pypi/simple/");
     let npm_url = match npm_url_arg {
         Some(u) => {
             valid_http_url(u, "--npm-url")?;
             u.trim().trim_end_matches('/').to_string()
         }
-        None => legacy_npm.clone(),
+        None => {
+            if entry_enabled && !host.is_empty() {
+                unified_npm.clone()
+            } else {
+                legacy_npm.clone()
+            }
+        }
     };
     let pypi_url = match pypi_url_arg {
         Some(u) => {
@@ -1032,18 +1056,25 @@ pub fn run_env(
             )
         );
     }
-    if entry_enabled
-        && !host.is_empty()
-        && reg.env_path().is_file()
-        && let Err(e) = set_env_key(
+    if entry_enabled && !host.is_empty() && reg.env_path().is_file() {
+        let public_base_url = format!("http://{host}:{entry_port}");
+        let base_changed =
+            reg.registry_public_base_url().as_deref() != Some(public_base_url.as_str());
+        match set_env_key(
             &reg.env_path(),
             "REGISTRY_PUBLIC_BASE_URL",
-            &format!("http://{host}:{entry_port}"),
-        )
-    {
-        eprintln!(
-            "警告：未能更新私服 REGISTRY_PUBLIC_BASE_URL（{e:#}）；可手工修改 .env.offline 后 stop → start"
-        );
+            &public_base_url,
+        ) {
+            Ok(()) if base_changed => println!("{}", t!("pkg_registry.env.registry_restart_hint")),
+            Ok(()) => {}
+            Err(e) => eprintln!(
+                "{}",
+                t!(
+                    "pkg_registry.env.public_base_url_update_failed",
+                    error = format!("{e:#}")
+                )
+            ),
+        }
     }
     if let Some(url) = python_downloads_json_url.as_deref() {
         println!(
@@ -1398,6 +1429,35 @@ mod tests {
         );
         assert_eq!(sorted_lines(after.lines()), sorted_lines(original.lines()));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn set_env_key_matches_trimmed_keys_and_appends_missing() {
+        let tmp = std::env::temp_dir().join(format!("pkgreg-env-set-key-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let env = tmp.join(".env.offline");
+        fs::write(
+            &env,
+            "# keep comment\nREGISTRY_MODE=offline\n  REGISTRY_PUBLIC_BASE_URL = old-value\n",
+        )
+        .unwrap();
+        set_env_key(&env, "REGISTRY_PUBLIC_BASE_URL", "http://10.0.0.5:31820").unwrap();
+        let out = fs::read_to_string(&env).unwrap();
+        assert_eq!(out.matches("REGISTRY_PUBLIC_BASE_URL=").count(), 1, "{out}");
+        assert!(out.contains("REGISTRY_PUBLIC_BASE_URL=http://10.0.0.5:31820\n"));
+        assert!(out.contains("# keep comment\n"));
+        assert!(out.contains("REGISTRY_MODE=offline\n"));
+
+        set_env_key(&env, "REGISTRY_SOFTWARE_VERSION", "0.1.542").unwrap();
+        let out = fs::read_to_string(&env).unwrap();
+        assert!(out.ends_with("REGISTRY_SOFTWARE_VERSION=0.1.542\n"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn superseded_keys_cover_mutually_exclusive_python_mirror_vars() {
+        assert!(SUPERSEDED_KEYS.contains(&"UV_PYTHON_INSTALL_MIRROR"));
+        assert!(SUPERSEDED_KEYS.contains(&"UV_PYTHON_DOWNLOADS_JSON_URL"));
     }
 
     #[test]
