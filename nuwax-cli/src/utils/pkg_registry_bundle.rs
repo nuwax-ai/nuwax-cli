@@ -1211,6 +1211,12 @@ mod tests {
         fs::write(src.join("docker-compose.offline.yml"), b"NEW_COMPOSE").unwrap();
         fs::write(src.join("config/verdaccio/htpasswd"), b"new:hash").unwrap();
         fs::write(src.join("config/verdaccio/config-offline.yaml"), b"NEW_CFG").unwrap();
+        fs::create_dir_all(src.join("overrides/registry-entry")).unwrap();
+        fs::write(
+            src.join("overrides/registry-entry/registry.override.json.example"),
+            b"EXAMPLE",
+        )
+        .unwrap();
 
         fs::create_dir_all(root.join("config/verdaccio")).unwrap();
         fs::write(root.join(".env.offline"), b"OLD_ENV").unwrap();
@@ -1218,6 +1224,12 @@ mod tests {
         fs::write(
             root.join("config/verdaccio/config-offline.yaml"),
             b"OLD_CFG",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("overrides/registry-entry")).unwrap();
+        fs::write(
+            root.join("overrides/registry-entry/registry.override.json"),
+            b"USER_OVERRIDE",
         )
         .unwrap();
 
@@ -1236,6 +1248,15 @@ mod tests {
         assert_eq!(
             fs::read(root.join("config/verdaccio/config-offline.yaml")).unwrap(),
             b"NEW_CFG"
+        );
+        // 用户元数据覆盖文件不在软件包 src 中，升级时保留；示例文件随包更新
+        assert_eq!(
+            fs::read(root.join("overrides/registry-entry/registry.override.json")).unwrap(),
+            b"USER_OVERRIDE"
+        );
+        assert_eq!(
+            fs::read(root.join("overrides/registry-entry/registry.override.json.example")).unwrap(),
+            b"EXAMPLE"
         );
         let _ = fs::remove_dir_all(&tmp);
     }
