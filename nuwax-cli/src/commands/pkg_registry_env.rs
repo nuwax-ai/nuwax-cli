@@ -40,6 +40,32 @@ fn superseded_keys<'k>(env_lines: &[(&'k str, String)]) -> HashSet<&'k str> {
         .collect()
 }
 
+/// 更新私服 `.env.offline` 中的单个键（不存在则追加），用于同步 `REGISTRY_PUBLIC_BASE_URL`。
+fn set_env_key(env_path: &Path, key: &str, value: &str) -> Result<()> {
+    let content = fs::read_to_string(env_path)
+        .with_context(|| format!("读取 {} 失败", env_path.display()))?;
+    let prefix = format!("{key}=");
+    let mut out = String::with_capacity(content.len() + key.len() + value.len() + 2);
+    let mut replaced = false;
+    for line in content.lines() {
+        if !replaced && line.starts_with(&prefix) {
+            out.push_str(&prefix);
+            out.push_str(value);
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if !replaced {
+        out.push_str(&prefix);
+        out.push_str(value);
+        out.push('\n');
+    }
+    fs::write(env_path, out).with_context(|| format!("写入 {} 失败", env_path.display()))?;
+    Ok(())
+}
+
 fn parse_env(content: &str) -> Vec<(String, String)> {
     content
         .lines()
@@ -70,7 +96,7 @@ fn valid_host(host: &str) -> bool {
 }
 
 /// 通过 UDP connect 获取默认路由所在本地 IP（不会真正发包）
-fn detect_host_ip() -> Option<String> {
+pub(crate) fn detect_host_ip() -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("10.255.255.255:1").ok()?;
     let ip = sock.local_addr().ok()?.ip();
@@ -589,6 +615,7 @@ fn build_env_lines_for(
     mode: &str,
     ca_cert_path: Option<&str>,
     python_mirror_url: Option<&str>,
+    python_downloads_json_url: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     // 与 K8s chart packagesRegistry.clientTimeouts 默认值保持一致
     let (npm_retries, npm_timeout, pip_retries, pip_timeout, uv_timeout) = if mode == "online" {
@@ -623,8 +650,12 @@ fn build_env_lines_for(
         lines.push(("SSL_CERT_FILE", ca.trim().to_string()));
         lines.push(("UV_NATIVE_TLS", "1".to_string()));
     }
-    // Python 解释器镜像（软件包 ≥ 0.1.541 的 python-mirror 服务）：uv 据此不再访问 GitHub 下载 Python
-    if let Some(url) = python_mirror_url.filter(|s| !s.trim().is_empty()) {
+    // Python 解释器（软件包 ≥ 0.1.541 的 python-mirror / ≥ 0.1.542 的 registry-entry）：
+    // 优先用统一入口的 uv 下载元数据（UV_PYTHON_DOWNLOADS_JSON_URL，不能与
+    // UV_PYTHON_INSTALL_MIRROR 同时设置）；老数据包没有元数据模板时回退静态路径镜像。
+    if let Some(url) = python_downloads_json_url.filter(|s| !s.trim().is_empty()) {
+        lines.push(("UV_PYTHON_DOWNLOADS_JSON_URL", url.trim().to_string()));
+    } else if let Some(url) = python_mirror_url.filter(|s| !s.trim().is_empty()) {
         lines.push(("UV_PYTHON_INSTALL_MIRROR", url.trim().to_string()));
     }
     lines
@@ -639,7 +670,7 @@ fn build_env_lines(
 ) -> Vec<(&'static str, String)> {
     let index = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
     let npm = format!("http://{host}:{npm_port}");
-    build_env_lines_for(&npm, &index, mode, None, None)
+    build_env_lines_for(&npm, &index, mode, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -813,6 +844,15 @@ pub fn run_env(
                     )
                 );
             }
+            if reg.registry_entry_enabled() {
+                println!(
+                    "{}",
+                    t!(
+                        "pkg_registry.env.status_entry",
+                        port = reg.registry_entry_port()
+                    )
+                );
+            }
             if let Some(ca) =
                 env_value(&env_path, "PACKAGES_REGISTRY_CA_CERT_PATH").filter(|s| !s.is_empty())
             {
@@ -850,8 +890,11 @@ pub fn run_env(
     if !host.is_empty() && !valid_host(&host) {
         bail!("{}", t!("pkg_registry.env.invalid_host", host = host));
     }
+    let entry_enabled = reg.registry_entry_enabled();
+    let entry_port = reg.registry_entry_port();
     let legacy_npm = format!("http://{host}:{npm_port}");
     let legacy_pypi = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
+    let unified_pypi = format!("http://{host}:{entry_port}/pypi/simple/");
     let npm_url = match npm_url_arg {
         Some(u) => {
             valid_http_url(u, "--npm-url")?;
@@ -864,7 +907,13 @@ pub fn run_env(
             valid_http_url(u, "--pypi-url")?;
             u.trim().to_string()
         }
-        None => legacy_pypi.clone(),
+        None => {
+            if entry_enabled && !host.is_empty() {
+                unified_pypi.clone()
+            } else {
+                legacy_pypi.clone()
+            }
+        }
     };
     if let Some(ca) = ca_cert_path
         && (ca.trim().is_empty() || ca.chars().any(|c| c.is_whitespace() || c.is_control()))
@@ -872,16 +921,43 @@ pub fn run_env(
         bail!("{}", t!("pkg_registry.env.invalid_ca_cert_path", path = ca));
     }
 
-    // Python 解释器镜像：已安装的软件包带 python-mirror 服务且未关闭时注入（与 npm/PyPI 同一台私服主机）。
+    // Python 解释器：统一入口启用且 python-mirror 未关闭时走入口；
+    // 有元数据模板优先注入 UV_PYTHON_DOWNLOADS_JSON_URL，老数据包回退 <base>/python；
+    // 未启用统一入口时走 python-mirror 直连端口。
     // 只显式传了 --npm-url/--pypi-url 且没有已记录主机时 host 为空，拼不出地址，不注入。
-    let python_mirror_url = (reg.python_mirror_enabled() && !host.is_empty())
-        .then(|| format!("http://{host}:{}", reg.python_mirror_port()));
+    let python_metadata_available = reg
+        .data_dir()
+        .join("python-mirror")
+        .join("metadata")
+        .join("python-downloads.template.json")
+        .is_file();
+    let (python_mirror_url, python_downloads_json_url) =
+        if host.is_empty() || !reg.python_mirror_enabled() {
+            (None, None)
+        } else if entry_enabled {
+            if python_metadata_available {
+                (
+                    None,
+                    Some(format!(
+                        "http://{host}:{entry_port}/metadata/python-downloads.json"
+                    )),
+                )
+            } else {
+                (Some(format!("http://{host}:{entry_port}/python")), None)
+            }
+        } else {
+            (
+                Some(format!("http://{host}:{}", reg.python_mirror_port())),
+                None,
+            )
+        };
     let env_lines = build_env_lines_for(
         &npm_url,
         &pypi_url,
         &mode,
         ca_cert_path,
         python_mirror_url.as_deref(),
+        python_downloads_json_url.as_deref(),
     );
     let mut env_block: Vec<String> = vec![
         "PACKAGES_REGISTRY_ENABLED=true".to_string(),
@@ -890,6 +966,11 @@ pub fn run_env(
         format!("PACKAGES_REGISTRY_NPM_URL={npm_url}"),
         format!("PACKAGES_REGISTRY_PYPI_INDEX_URL={pypi_url}"),
     ];
+    if entry_enabled && !host.is_empty() {
+        env_block.push(format!(
+            "PACKAGES_REGISTRY_ENTRY_URL=http://{host}:{entry_port}"
+        ));
+    }
     if pypi_url.starts_with("http://")
         && let Some(h) = url_host(&pypi_url)
     {
@@ -942,7 +1023,34 @@ pub fn run_env(
             t!("pkg_registry.env.applied_ca_cert", path = ca.trim())
         );
     }
-    if let Some(url) = python_mirror_url.as_deref() {
+    if entry_enabled && !host.is_empty() {
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.env.applied_entry",
+                url = format!("http://{host}:{entry_port}")
+            )
+        );
+    }
+    if entry_enabled
+        && !host.is_empty()
+        && reg.env_path().is_file()
+        && let Err(e) = set_env_key(
+            &reg.env_path(),
+            "REGISTRY_PUBLIC_BASE_URL",
+            &format!("http://{host}:{entry_port}"),
+        )
+    {
+        eprintln!(
+            "警告：未能更新私服 REGISTRY_PUBLIC_BASE_URL（{e:#}）；可手工修改 .env.offline 后 stop → start"
+        );
+    }
+    if let Some(url) = python_downloads_json_url.as_deref() {
+        println!(
+            "{}",
+            t!("pkg_registry.env.applied_python_downloads_json", url = url)
+        );
+    } else if let Some(url) = python_mirror_url.as_deref() {
         println!(
             "{}",
             t!("pkg_registry.env.applied_python_mirror", url = url)
@@ -1017,6 +1125,7 @@ mod tests {
             "offline",
             Some("/etc/ssl/certs/nuwax-corp-ca.pem"),
             None,
+            None,
         );
         let map: std::collections::HashMap<_, _> = lines.iter().cloned().collect();
         assert!(!map.contains_key("PIP_TRUSTED_HOST"));
@@ -1056,6 +1165,7 @@ mod tests {
             "online",
             None,
             Some(" http://10.0.0.5:3142 "),
+            None,
         );
         let map: std::collections::HashMap<_, _> = lines.iter().cloned().collect();
         // Python 解释器镜像地址去空白后注入；空白地址不注入
@@ -1069,11 +1179,29 @@ mod tests {
                 "http://a:3141/x/",
                 "online",
                 None,
-                Some("   ")
+                Some("   "),
+                None
             )
             .iter()
             .any(|(k, _)| *k == "UV_PYTHON_INSTALL_MIRROR")
         );
+        // 有 uv 下载元数据时只注入 UV_PYTHON_DOWNLOADS_JSON_URL，不与 UV_PYTHON_INSTALL_MIRROR 同时出现
+        let with_meta = build_env_lines_for(
+            "http://a:4873",
+            "http://a:3141/x/",
+            "online",
+            None,
+            Some("http://a:31820/python"),
+            Some(" http://a:31820/metadata/python-downloads.json "),
+        );
+        let meta_map: std::collections::HashMap<_, _> = with_meta.iter().cloned().collect();
+        assert_eq!(
+            meta_map
+                .get("UV_PYTHON_DOWNLOADS_JSON_URL")
+                .map(String::as_str),
+            Some("http://a:31820/metadata/python-downloads.json")
+        );
+        assert!(!meta_map.contains_key("UV_PYTHON_INSTALL_MIRROR"));
         assert_eq!(
             map.get("PIP_TRUSTED_HOST").map(String::as_str),
             Some("pypi.internal")

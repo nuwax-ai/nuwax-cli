@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 use crate::cli::PkgRegistryCommand;
-use crate::commands::pkg_registry_env::run_env;
+use crate::commands::pkg_registry_env::{detect_host_ip, run_env};
 use crate::docker_service::pkg_registry::PkgRegistry;
 use crate::utils::pkg_registry_bundle as bundle;
 use rust_i18n::t;
@@ -1704,6 +1704,21 @@ async fn install_staged(
 
     // 10. --mode / 端口 / 密码覆盖（仅显式传入时）
     let mut env_updates: Vec<(String, String)> = Vec::new();
+    env_updates.push((
+        "REGISTRY_SOFTWARE_VERSION".to_string(),
+        manifest.bundle_version.clone(),
+    ));
+    // 统一入口元数据里的绝对 URL 需要对外 base；首次安装自动按本机 IP + 入口端口写入，
+    // 之后可用 env --apply --host 或手工修改 .env.offline 覆盖。
+    if reg.registry_entry_enabled()
+        && reg.registry_public_base_url().is_none()
+        && let Some(ip) = detect_host_ip()
+    {
+        env_updates.push((
+            "REGISTRY_PUBLIC_BASE_URL".to_string(),
+            format!("http://{ip}:{}", reg.registry_entry_port()),
+        ));
+    }
     if let Some(p) = verdaccio_port {
         env_updates.push(("VERDACCIO_PORT".to_string(), p.to_string()));
     }
@@ -2042,11 +2057,25 @@ async fn update_package_staged(
             bail!("{}", t!("pkg_registry.cmd.src_missing_env_template"));
         }
         ensure_env_defaults(&reg.env_path(), &reg.root().join(".env.offline.example"))?;
+        let mut updates = vec![(
+            "REGISTRY_SOFTWARE_VERSION".to_string(),
+            manifest.bundle_version.clone(),
+        )];
+        if reg.registry_entry_enabled()
+            && reg.registry_public_base_url().is_none()
+            && let Some(ip) = detect_host_ip()
+        {
+            updates.push((
+                "REGISTRY_PUBLIC_BASE_URL".to_string(),
+                format!("http://{ip}:{}", reg.registry_entry_port()),
+            ));
+        }
         if let Some(img) = manifest_pingap_image(manifest)
             && let Some(tag) = image_tag(&img.image)
         {
-            set_env_values(&reg.env_path(), &[("PINGAP_IMAGE_TAG".to_string(), tag)])?;
+            updates.push(("PINGAP_IMAGE_TAG".to_string(), tag));
         }
+        set_env_values(&reg.env_path(), &updates)?;
         let staged_manifest = staging.join("manifest.json");
         if staged_manifest.is_file() {
             fs::copy(&staged_manifest, reg.root().join("manifest.json"))
@@ -2426,6 +2455,16 @@ async fn status() -> Result<()> {
             )
         );
     }
+    let registry_entry = reg.registry_entry_enabled();
+    if registry_entry {
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.entry_status",
+                port = reg.registry_entry_port()
+            )
+        );
+    }
     let ingress = env_map
         .get("REGISTRY_INGRESS")
         .map(String::as_str)
@@ -2459,8 +2498,11 @@ async fn status() -> Result<()> {
         if s.name == "pingap" && ingress != "pingap" {
             continue;
         }
-        // 关闭了 Python 解释器镜像（或老软件包没有该服务）时，不列出一个永远停着的容器
+        // 关闭了 Python 解释器镜像 / 统一入口（或老软件包没有该服务）时，不列出一个永远停着的容器
         if s.name == "python-mirror" && !python_mirror {
+            continue;
+        }
+        if s.name == "registry-entry" && !registry_entry {
             continue;
         }
         println!("  {:<14} {:?}  {}", s.name, s.status, s.image);
@@ -2840,9 +2882,13 @@ async fn doctor() -> Result<()> {
         match reg.status().await {
             Ok(services) => {
                 let python_mirror = reg.python_mirror_enabled();
+                let registry_entry = reg.registry_entry_enabled();
                 for s in &services {
-                    // 关闭的 Python 解释器镜像（或老软件包没有该服务）不列出，避免把一个本就不该有的容器报成异常
+                    // 关闭的 Python 解释器镜像 / 统一入口（或老软件包没有该服务）不列出，避免把本就不该有的容器报成异常
                     if s.name == "python-mirror" && !python_mirror {
+                        continue;
+                    }
+                    if s.name == "registry-entry" && !registry_entry {
                         continue;
                     }
                     println!(

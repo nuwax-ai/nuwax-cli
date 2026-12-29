@@ -15,6 +15,10 @@ use tracing::info;
 const PYTHON_MIRROR_SERVICE: &str = "python-mirror";
 /// 与软件包 compose 的默认端口一致（`${PYTHON_MIRROR_PORT:-3142}`）
 const PYTHON_MIRROR_DEFAULT_PORT: u16 = 3142;
+/// 统一入口 + 元数据服务（软件包 ≥ 0.1.542 的 compose 才有；客户端只填一个 base 地址）
+const REGISTRY_ENTRY_SERVICE: &str = "registry-entry";
+/// 与软件包 compose 的默认端口一致（`${REGISTRY_ENTRY_PORT:-31820}`）
+const REGISTRY_ENTRY_DEFAULT_PORT: u16 = 31820;
 
 /// 私服 compose 项目句柄
 pub struct PkgRegistry {
@@ -107,7 +111,38 @@ impl PkgRegistry {
             .unwrap_or(PYTHON_MIRROR_DEFAULT_PORT)
     }
 
-    /// 需要启动的服务列表（可选 pingap 入口、可选 python-mirror）
+    /// 是否启用统一入口 + 元数据服务：软件包 ≥ 0.1.542 的 compose 才有 `registry-entry`，
+    /// 且 `.env.offline` 没有用 `REGISTRY_ENTRY_ENABLED=false|0|no|off` 显式关闭。
+    fn registry_entry_enabled_in(compose: &str, flag: Option<&str>) -> bool {
+        if !Self::compose_has_service(compose, REGISTRY_ENTRY_SERVICE) {
+            return false;
+        }
+        let disabled = ["false", "0", "no", "off"];
+        !flag.is_some_and(|v| disabled.contains(&v.trim().to_ascii_lowercase().as_str()))
+    }
+
+    pub fn registry_entry_enabled(&self) -> bool {
+        let compose = std::fs::read_to_string(self.compose_path()).unwrap_or_default();
+        Self::registry_entry_enabled_in(
+            &compose,
+            self.env_value("REGISTRY_ENTRY_ENABLED").as_deref(),
+        )
+    }
+
+    /// 统一入口对外端口（`.env.offline` 的 `REGISTRY_ENTRY_PORT`，默认 31820）
+    pub fn registry_entry_port(&self) -> u16 {
+        self.env_value("REGISTRY_ENTRY_PORT")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(REGISTRY_ENTRY_DEFAULT_PORT)
+    }
+
+    /// 统一入口元数据使用的对外 base（`.env.offline` 的 `REGISTRY_PUBLIC_BASE_URL`）
+    pub fn registry_public_base_url(&self) -> Option<String> {
+        self.env_value("REGISTRY_PUBLIC_BASE_URL")
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// 需要启动的服务列表（可选 pingap 入口、可选 python-mirror、可选统一入口）
     fn service_names(&self) -> Vec<String> {
         let mut names = vec!["verdaccio".to_string(), "devpi".to_string()];
         if self.ingress_enabled() {
@@ -115,6 +150,9 @@ impl PkgRegistry {
         }
         if self.python_mirror_enabled() {
             names.push(PYTHON_MIRROR_SERVICE.to_string());
+        }
+        if self.registry_entry_enabled() {
+            names.push(REGISTRY_ENTRY_SERVICE.to_string());
         }
         names
     }
@@ -181,6 +219,12 @@ impl PkgRegistry {
         if self.ingress_enabled() {
             container_names.push("packages-registry-pingap");
         }
+        if self.python_mirror_enabled() {
+            container_names.push("packages-registry-python-mirror");
+        }
+        if self.registry_entry_enabled() {
+            container_names.push("packages-registry-entry");
+        }
         loop {
             let mut all_healthy = true;
             for name in &container_names {
@@ -238,7 +282,7 @@ impl PkgRegistry {
 mod tests {
     use super::*;
 
-    const NEW_COMPOSE: &str = "services:\n  verdaccio:\n    image: v\n  devpi:\n    image: d\n  python-mirror:\n    image: p\n";
+    const NEW_COMPOSE: &str = "services:\n  verdaccio:\n    image: v\n  devpi:\n    image: d\n  python-mirror:\n    image: p\n  registry-entry:\n    image: e\n";
     const OLD_COMPOSE: &str = "services:\n  verdaccio:\n    image: v\n  devpi:\n    image: d\n  pingap:\n    profiles: [ingress]\n";
 
     #[test]
@@ -282,5 +326,34 @@ mod tests {
             "services:\n  devpi:\n    python-mirror: x\n",
             "python-mirror"
         ));
+    }
+
+    #[test]
+    fn registry_entry_requires_the_service_in_the_bundle_compose() {
+        // 老软件包（0.1.541 及以前）的 compose 没有 registry-entry：无论开关如何都不能启动它
+        assert!(!PkgRegistry::registry_entry_enabled_in(
+            OLD_COMPOSE,
+            Some("true")
+        ));
+        assert!(!PkgRegistry::registry_entry_enabled_in("", Some("true")));
+        assert!(!PkgRegistry::registry_entry_enabled_in(OLD_COMPOSE, None));
+    }
+
+    #[test]
+    fn registry_entry_switch_defaults_to_on_and_honours_disable_values() {
+        assert!(
+            PkgRegistry::registry_entry_enabled_in(NEW_COMPOSE, None),
+            "未设置时默认启用"
+        );
+        assert!(PkgRegistry::registry_entry_enabled_in(
+            NEW_COMPOSE,
+            Some("true")
+        ));
+        for off in ["false", "FALSE", "0", "no", "Off", " false "] {
+            assert!(
+                !PkgRegistry::registry_entry_enabled_in(NEW_COMPOSE, Some(off)),
+                "{off:?}"
+            );
+        }
     }
 }
