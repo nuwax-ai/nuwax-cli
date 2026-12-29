@@ -1,6 +1,6 @@
 [package]
 name = "nuwax-cli"
-version = "1.0.148"
+version = "1.0.149"
 description = "Docker service management and upgrade CLI"
 edition.workspace = true
 authors.workspace = true
