@@ -2463,7 +2463,7 @@ async fn status() -> Result<()> {
         if s.name == "python-mirror" && !python_mirror {
             continue;
         }
-        println!("  {:<10} {:?}  {}", s.name, s.status, s.image);
+        println!("  {:<14} {:?}  {}", s.name, s.status, s.image);
     }
     match bundle::check_data_integrity(&reg.data_dir()) {
         Ok(counts) => println!(
@@ -2839,12 +2839,17 @@ async fn doctor() -> Result<()> {
     if reg.compose_path().is_file() && reg.env_path().is_file() && docker_ok {
         match reg.status().await {
             Ok(services) => {
+                let python_mirror = reg.python_mirror_enabled();
                 for s in &services {
+                    // 关闭的 Python 解释器镜像（或老软件包没有该服务）不列出，避免把一个本就不该有的容器报成异常
+                    if s.name == "python-mirror" && !python_mirror {
+                        continue;
+                    }
                     println!(
                         "{}",
                         t!(
                             "pkg_registry.cmd.container_line",
-                            name = format!("{:<10}", s.name),
+                            name = format!("{:<14}", s.name),
                             status = format!("{:?}", s.status),
                             image = s.image
                         )
