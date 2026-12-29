@@ -1233,6 +1233,7 @@ pkg_registry:
     start_failed: "Failed to start the package registry"
     stop_failed: "Failed to stop the package registry"
     restart_failed: "Failed to restart the package registry"
+    metadata_failed: "Failed to regenerate unified entry metadata (check overrides/registry-entry)"
     health_timeout: "Timed out waiting for the package registry to become healthy (%{timeout}s). Check: docker logs packages-registry-devpi / packages-registry-verdaccio / packages-registry-pingap"
     status_failed: "Failed to query the package registry status"
     load_image_failed: "Failed to load image: %{path}"

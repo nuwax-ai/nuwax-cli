@@ -17,6 +17,8 @@ const PYTHON_MIRROR_SERVICE: &str = "python-mirror";
 const PYTHON_MIRROR_DEFAULT_PORT: u16 = 3142;
 /// 统一入口 + 元数据服务（软件包 ≥ 0.1.542 的 compose 才有；客户端只填一个 base 地址）
 const REGISTRY_ENTRY_SERVICE: &str = "registry-entry";
+/// 统一入口元数据生成/校验一次性服务（软件包 ≥ 0.1.542 的 compose 才有）
+const REGISTRY_METADATA_SERVICE: &str = "registry-metadata";
 /// 与软件包 compose 的默认端口一致（`${REGISTRY_ENTRY_PORT:-31820}`）
 const REGISTRY_ENTRY_DEFAULT_PORT: u16 = 31820;
 
@@ -206,6 +208,14 @@ impl PkgRegistry {
 
     /// 重启私服服务（含 profile=ingress 下已运行的 pingap）
     pub async fn restart(&self) -> Result<()> {
+        // 重新生成统一入口元数据（覆盖文件修改后 restart 即生效）；校验失败则中止重启
+        let compose = std::fs::read_to_string(self.compose_path()).unwrap_or_default();
+        if Self::compose_has_service(&compose, REGISTRY_METADATA_SERVICE) {
+            self.manager
+                .run_compose_service_once(REGISTRY_METADATA_SERVICE)
+                .await
+                .context(t!("pkg_registry.compose.metadata_failed"))?;
+        }
         self.manager
             .restart_services_with_profiles(&["ingress"])
             .await

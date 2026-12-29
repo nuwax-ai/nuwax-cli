@@ -319,6 +319,22 @@ impl DockerManager {
         Ok(())
     }
 
+    /// 运行一次性 Compose 服务（如 registry-metadata），等待其退出并检查退出码
+    pub async fn run_compose_service_once(&self, service_name: &str) -> Result<()> {
+        let output = self
+            .run_compose_command(&["run", "--rm", service_name])
+            .await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(anyhow::anyhow!(
+                "Compose one-shot service {service_name} failed (exit {:?}): stderr: {stderr}; stdout: {stdout}",
+                output.status.code()
+            ));
+        }
+        Ok(())
+    }
+
     /// 获取服务状态 - 使用 ducker 库实现，只返回docker-compose中定义的服务
     pub async fn get_services_status(&self) -> Result<Vec<ServiceInfo>> {
         info!("Using ducker library to query container status...");

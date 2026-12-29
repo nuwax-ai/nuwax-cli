@@ -1269,6 +1269,7 @@ pkg_registry:
     start_failed: "启动包私服失败"
     stop_failed: "停止包私服失败"
     restart_failed: "重启包私服失败"
+    metadata_failed: "重新生成统一入口元数据失败（检查 overrides/registry-entry 覆盖文件）"
     health_timeout: "等待包私服健康检查超时（%{timeout}s）。排查: docker logs packages-registry-devpi / packages-registry-verdaccio / packages-registry-pingap"
     status_failed: "查询包私服状态失败"
     load_image_failed: "载入镜像失败: %{path}"
