@@ -527,16 +527,28 @@ pub async fn run_manifest_migration(
             manifest.permissions.user_env
         );
     }
+    info!(
+        app_user = account_trimmed,
+        bootstrap_path = manifest.bootstrap.path,
+        permissions_path = manifest.permissions.path,
+        schemas = manifest.schemas.len(),
+        "Manifest migration plan validated"
+    );
 
     // 1) 幂等建库（独立于表差异）
+    info!(
+        path = manifest.bootstrap.path,
+        "Manifest migration stage 1/3: applying idempotent bootstrap"
+    );
     let bootstrap_sql = std::fs::read_to_string(docker_root.join(&manifest.bootstrap.path))
         .with_context(|| format!("failed to read bootstrap {}", manifest.bootstrap.path))?;
-    executor
+    let bootstrap_applied = executor
         .execute_diff_sql_once(&bootstrap_sql)
         .await
         .context("manifest bootstrap (CREATE DATABASE IF NOT EXISTS) failed")?;
     info!(
         databases = ?manifest.databases.iter().map(|db| db.name.as_str()).collect::<Vec<_>>(),
+        statements = bootstrap_applied.len(),
         "Manifest bootstrap applied (idempotent CREATE DATABASE)"
     );
 
@@ -546,6 +558,10 @@ pub async fn run_manifest_migration(
     //    - 先按【未转义】模式 REVOKE 收敛早期 CLI 版本可能已加入的宽权限行，
     //      再按【转义】模式精确 GRANT（二者是不同权限行，REVOKE 不影响精确行）；
     //    - 专用会话执行（NO_BACKSLASH_ESCAPES + 恢复 sql_mode），账户名仅加倍单引号。
+    info!(
+        app_user = account_trimmed,
+        "Manifest migration stage 2/3: applying application account grants"
+    );
     let account = app_user.replace('\'', "''");
     // 收敛范围只覆盖【实际存在】的未转义宽权限行（GRANT 的库名模式按字面存储于
     // mysql.db.Db：宽行为 `agent_platform`，精确行为 `agent\_platform`，互不影响）；
@@ -576,20 +592,36 @@ pub async fn run_manifest_migration(
         ));
     }
     statements.push("FLUSH PRIVILEGES;".to_string());
+    let statements_count = statements.len();
     executor
         .execute_privilege_statements(&statements)
         .await
         .context("manifest permissions (GRANT) failed")?;
+    info!(
+        app_user = account_trimmed,
+        statements = statements_count,
+        existing_unscoped_patterns = existing_patterns.len(),
+        "Manifest permissions (GRANT) applied"
+    );
 
     // 3) 按 schemas 逐库 Live Diff（schema 文件只含唯一 USE + 目标表结构）
+    info!(
+        schemas = ?manifest.schemas.iter().map(|schema| format!("{}:{}", schema.database, schema.path)).collect::<Vec<_>>(),
+        "Manifest migration stage 3/3: parsing schema templates and generating per-database live diff"
+    );
     let mut templates = Vec::with_capacity(manifest.schemas.len());
     for schema in &manifest.schemas {
         let sql = std::fs::read_to_string(docker_root.join(&schema.path))
             .with_context(|| format!("failed to read schema {}", schema.path))?;
-        templates.push(
-            parse_schema_template(&sql)
-                .with_context(|| format!("schema {} failed to parse", schema.path))?,
+        let template = parse_schema_template(&sql)
+            .with_context(|| format!("schema {} failed to parse", schema.path))?;
+        info!(
+            database = %schema.database,
+            path = schema.path,
+            tables = template.tables.len(),
+            "Schema template parsed for live diff"
         );
+        templates.push(template);
     }
     generate_live_schema_diff_multi(executor, &templates, "target version")
         .await

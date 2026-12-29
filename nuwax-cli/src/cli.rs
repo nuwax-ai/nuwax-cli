@@ -105,6 +105,22 @@ pub enum AutoUpgradeDeployCommand {
     },
     /// Show current auto upgrade configuration
     Status,
+    /// Synchronize MySQL schema from the currently installed deployment package without redeploying
+    SyncMysql {
+        /// Specify custom docker-compose config file path
+        #[arg(
+            long,
+            help = "Specify custom docker-compose config file path (default: docker/docker-compose.yml)"
+        )]
+        config: Option<PathBuf>,
+        /// Specify docker-compose project name
+        #[arg(
+            short = 'p',
+            long,
+            help = "Specify docker-compose project name (default: read from compose file or use 'docker')"
+        )]
+        project: Option<String>,
+    },
     /// Offline deployment from local archive (全量升级模式)
     OfflineDeploy {
         /// Local archive file path
@@ -642,5 +658,31 @@ mod tests {
         assert!(
             Cli::try_parse_from(["nuwax-cli", "auto-upgrade-deploy", "run", "--registry"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_sync_mysql_subcommand() {
+        let cli = Cli::parse_from([
+            "nuwax-cli",
+            "auto-upgrade-deploy",
+            "sync-mysql",
+            "--config",
+            "docker/custom-compose.yml",
+            "-p",
+            "nuwax146",
+        ]);
+        match cli.command {
+            Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::SyncMysql {
+                config,
+                project,
+            }) => {
+                assert_eq!(
+                    config.as_deref(),
+                    Some(std::path::Path::new("docker/custom-compose.yml"))
+                );
+                assert_eq!(project.as_deref(), Some("nuwax146"));
+            }
+            _ => panic!("expected sync-mysql command"),
+        }
     }
 }

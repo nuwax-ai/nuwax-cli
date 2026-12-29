@@ -470,6 +470,9 @@ pub mod sql {
     /// 差异 SQL 文件名
     pub const DIFF_SQL_FILE: &str = "upgrade_diff.sql";
 
+    /// 数据库迁移诊断报告文件名（位于 temp_sql/ 下）
+    pub const MIGRATION_REPORT_FILE: &str = "migration_report.json";
+
     /// Schema 模板清单：Live Diff 逐库对比的目标 DDL。
     /// 每个文件对应一个数据库（靠文件内唯一的 `USE` 语句归属库），
     /// 纯数据文件（如 init_mysql_data.sql）不属于此清单。

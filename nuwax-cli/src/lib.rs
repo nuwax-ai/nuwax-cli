@@ -29,7 +29,7 @@ pub use docker_service::{
 };
 pub use error_report::{format_error, format_error_with_env};
 pub use init::run_init;
-pub use utils::{extract_docker_service, setup_logging}; // 导出解压函数和匹配器
+pub use utils::{extract_docker_service, setup_logging, setup_logging_with_deploy_log}; // 导出解压函数和匹配器
 
 // 重新导出核心功能
 pub use client_core::{config_manager::ConfigManager, database_manager::DatabaseManager};

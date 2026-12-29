@@ -8,7 +8,7 @@ use client_core::{DuckError, environment::Environment};
 use nuwax_cli::{
     AutoUpgradeDeployCommand, Cli, CliApp, Commands, UpgradeSubcommand,
     check_and_install_nuwax_cli_update_early, format_error, format_error_with_env, run_diff_sql,
-    run_init, setup_logging,
+    run_init, setup_logging_with_deploy_log,
 };
 use rust_i18n::set_locale;
 use std::borrow::Cow;
@@ -73,6 +73,55 @@ fn detect_and_set_language() -> Option<String> {
     }
 }
 
+/// 自动部署升级类命令的动作名（用于归档日志文件名）；其他命令不自动归档日志。
+fn deployment_action_name(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::Run { .. }) => Some("run"),
+        Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::RegistryDeploy { .. }) => {
+            Some("registry-deploy")
+        }
+        Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::OfflineDeploy { .. }) => {
+            Some("offline-deploy")
+        }
+        Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::SyncMysql { .. }) => {
+            Some("sync-mysql")
+        }
+        _ => None,
+    }
+}
+
+const DEPLOY_LOG_DIR_DEFAULT: &str = "deploy_logs";
+const DEPLOY_LOG_DIR_ENV: &str = "NUWAX_DEPLOY_LOG_DIR";
+const DEPLOY_LOG_FILE_PREFIX: &str = "auto-upgrade-deploy";
+
+/// 解析并创建本次部署日志的归档路径：默认在工作目录的 `deploy_logs/` 下
+/// （与 `temp_sql/`、`history_sql/` 平级），可用 `NUWAX_DEPLOY_LOG_DIR` 覆盖目录。
+/// 若设置了 `DUCK_LOG_FILE` 则保持旧的文件日志行为，不重复指定。
+fn deployment_log_path(command: &Commands) -> Option<std::path::PathBuf> {
+    let action = deployment_action_name(command)?;
+    if std::env::var_os("DUCK_LOG_FILE").is_some() {
+        return None;
+    }
+    let configured = std::env::var_os(DEPLOY_LOG_DIR_ENV).map_or_else(
+        || std::path::PathBuf::from(DEPLOY_LOG_DIR_DEFAULT),
+        std::path::PathBuf::from,
+    );
+    let directory = if configured.is_absolute() {
+        configured
+    } else {
+        std::env::current_dir().ok()?.join(configured)
+    };
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!(
+            "Warning: failed to create deployment log directory {}: {error}",
+            directory.display()
+        );
+        return None;
+    }
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    Some(directory.join(format!("{DEPLOY_LOG_FILE_PREFIX}-{action}_{timestamp}.log")))
+}
+
 #[tokio::main]
 async fn main() {
     // Initialize rustls with ring crypto provider (replaces system OpenSSL dependency)
@@ -89,7 +138,16 @@ async fn main() {
 
     // 设置日志记录（日志走 stderr，stdout 留给数据输出）
     // 必须先于环境提示：否则下面提示里的 warn! 会因 tracing 订阅者尚未安装而被丢弃
-    setup_logging(cli.verbose);
+    let deploy_log_path = deployment_log_path(&cli.command);
+    let active_deploy_log = setup_logging_with_deploy_log(cli.verbose, deploy_log_path);
+    if deployment_action_name(&cli.command).is_some()
+        && let Some(path) = active_deploy_log.as_ref()
+    {
+        info!(
+            log_file = %path.display(),
+            "📝 Deployment log is being archived to file"
+        );
+    }
 
     if let Some(lang) = unsupported_lang {
         let supported = available_locales!().join(" / ");
@@ -327,5 +385,25 @@ mod tests {
         assert_eq!(resolve_locale("zh-cn", &available), Some("zh-CN"));
         assert_eq!(resolve_locale("zh_TW", &available), Some("zh-TW"));
         assert_eq!(resolve_locale("fr", &available), None);
+    }
+
+    #[test]
+    fn deployment_log_actions_cover_deploy_and_sync_commands() {
+        for (args, expected) in [
+            (vec!["nuwax-cli", "auto-upgrade-deploy", "run"], "run"),
+            (
+                vec!["nuwax-cli", "auto-upgrade-deploy", "registry-deploy"],
+                "registry-deploy",
+            ),
+            (
+                vec!["nuwax-cli", "auto-upgrade-deploy", "sync-mysql"],
+                "sync-mysql",
+            ),
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(deployment_action_name(&cli.command), Some(expected));
+        }
+        let status = Cli::parse_from(["nuwax-cli", "status"]);
+        assert_eq!(deployment_action_name(&status.command), None);
     }
 }

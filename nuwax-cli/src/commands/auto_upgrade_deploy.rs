@@ -932,6 +932,78 @@ fn env_snapshot_for_strategy(
     }
 }
 
+/// 仅同步 MySQL 库表结构：复用当前已安装的 `docker/` 包内 schema 模板和
+/// `execute_sql_diff_upgrade` 的 bootstrap → 授权 → Live Diff → 校验流程，
+/// 不下载/解压/替换部署包，也不重启应用服务。
+async fn run_sync_mysql(
+    app: &mut CliApp,
+    config_file: Option<PathBuf>,
+    project_name: Option<String>,
+) -> Result<()> {
+    let context = DeploymentContext::new(&app.docker_manager, &config_file, &project_name)?;
+    let docker_manager = &context.manager;
+    if !docker_manager.get_compose_file().is_file() {
+        anyhow::bail!(
+            "No deployed Compose file found at {}; run a deployment first",
+            docker_manager.get_compose_file().display()
+        );
+    }
+    if !context.package_root.is_dir() {
+        anyhow::bail!(
+            "Deployment package directory not found: {}",
+            context.package_root.display()
+        );
+    }
+    if !docker_manager.get_env_file().is_file() {
+        anyhow::bail!(
+            "Deployment environment file not found: {}",
+            docker_manager.get_env_file().display()
+        );
+    }
+    // 先校验当前 package 内 manifest/schema 文件，缺文件或模板损坏时不要触碰 MySQL。
+    resolve_migration_plan(&context.package_root)
+        .context("Currently installed schema templates are invalid or incomplete")?;
+    info!(
+        installed_version = %app.config.get_docker_versions(),
+        package_root = %context.package_root.display(),
+        "Synchronizing MySQL schema for the currently installed deployment"
+    );
+    warn!(
+        "Schema synchronization runs DDL against the live MySQL service and does not stop application services; back up the database before running and prefer a low-traffic window"
+    );
+    docker_manager.invalidate_compose_config_cache();
+    match docker_manager.get_service_container_id("mysql").await {
+        Ok(container_id) => info!(
+            container_id = %container_id,
+            "MySQL service is already running; reusing the existing container"
+        ),
+        Err(_) => {
+            info!("MySQL service is not running; starting mysql and its dependencies...");
+            docker_manager
+                .up_services(&["mysql".to_string()], false)
+                .await
+                .context("Failed to start MySQL service for schema synchronization")?;
+        }
+    }
+    let executor = wait_for_mysql_connection(
+        docker_manager.get_compose_file(),
+        docker_manager.get_env_file(),
+    )
+    .await
+    .context("MySQL did not become connectable for schema synchronization")?;
+    info!(
+        package_root = %context.package_root.display(),
+        "Applying MySQL schema differences from the currently installed package; application services are left running"
+    );
+    execute_sql_diff_upgrade(&executor, &context.package_root).await?;
+    info!(
+        "✅ MySQL schema synchronization completed; diagnostic report: {}/{}",
+        sql::TEMP_SQL_DIR,
+        sql::MIGRATION_REPORT_FILE
+    );
+    Ok(())
+}
+
 /// 运行自动升级部署相关命令的统一入口
 pub async fn handle_auto_upgrade_deploy_command(
     app: &mut CliApp,
@@ -959,6 +1031,10 @@ pub async fn handle_auto_upgrade_deploy_command(
         AutoUpgradeDeployCommand::Status => {
             info!("Show auto-upgrade deployment status");
             show_status(app).await
+        }
+        AutoUpgradeDeployCommand::SyncMysql { config, project } => {
+            info!("🔄 Starting MySQL schema synchronization (no redeploy)...");
+            run_sync_mysql(app, config, project).await
         }
         AutoUpgradeDeployCommand::OfflineDeploy {
             archive,
@@ -1403,9 +1479,9 @@ pub async fn show_status(app: &mut CliApp) -> Result<()> {
 /// # 参数
 /// - `diff_sql_path`: 差异SQL文件路径
 /// - `status`: 状态标识 ("executed", "failed", "no_exec")
-async fn archive_diff_sql_file(diff_sql_path: &Path, status: &str) -> Result<()> {
+async fn archive_diff_sql_file(diff_sql_path: &Path, status: &str) -> Result<Option<PathBuf>> {
     if !diff_sql_path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
 
     let parent = diff_sql_path.parent().unwrap_or(Path::new("."));
@@ -1426,16 +1502,267 @@ async fn archive_diff_sql_file(diff_sql_path: &Path, status: &str) -> Result<()>
                 status = status_desc,
                 path = new_path.display()
             );
-            Ok(())
+            Ok(Some(new_path))
         }
         Err(e) => {
             warn!(
                 "⚠️ Failed to archive diff SQL file: {error}",
                 error = e.to_string()
             );
-            Ok(()) // 归档失败不影响主流程
+            Ok(None) // 归档失败不影响主流程
         }
     }
+}
+
+type DatabaseTemplateTables =
+    std::collections::HashMap<String, client_core::sql_diff::TableDefinition>;
+
+fn local_report_timestamp() -> String {
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f %z")
+        .to_string()
+}
+
+#[derive(serde::Serialize)]
+struct MigrationDbReport {
+    database: String,
+    template_tables: usize,
+    template_columns: usize,
+    changes: String,
+    added_tables: Vec<String>,
+}
+
+#[derive(serde::Serialize, Default)]
+struct SchemaVerificationReport {
+    passed: bool,
+    checked_tables: usize,
+    checked_columns: usize,
+    missing_tables: Vec<String>,
+    missing_columns: Vec<String>,
+}
+
+impl SchemaVerificationReport {
+    fn failure_message(&self) -> String {
+        let format_items = |items: &[String]| {
+            let mut sorted = items.to_vec();
+            sorted.sort();
+            const LIMIT: usize = 20;
+            if sorted.len() > LIMIT {
+                let remaining = sorted.len() - LIMIT;
+                format!("{} ... (+{} more)", sorted[..LIMIT].join(", "), remaining)
+            } else {
+                sorted.join(", ")
+            }
+        };
+        format!(
+            "Post-migration schema verification failed: {} missing table(s), {} missing column(s); tables=[{}] columns=[{}]; see {}/{}",
+            self.missing_tables.len(),
+            self.missing_columns.len(),
+            format_items(&self.missing_tables),
+            format_items(&self.missing_columns),
+            sql::TEMP_SQL_DIR,
+            sql::MIGRATION_REPORT_FILE
+        )
+    }
+}
+
+#[derive(serde::Serialize)]
+struct MigrationReport {
+    schema_version: u32,
+    status: String,
+    stage: String,
+    started_at: String,
+    updated_at: String,
+    finished_at: Option<String>,
+    package_root: String,
+    diff_file: Option<String>,
+    sql_statements: usize,
+    error: Option<String>,
+    databases: Vec<MigrationDbReport>,
+    verification: Option<SchemaVerificationReport>,
+}
+
+impl MigrationReport {
+    fn new(package_root: &Path) -> Self {
+        let now = local_report_timestamp();
+        Self {
+            schema_version: 1,
+            status: "running".to_string(),
+            stage: "preparing".to_string(),
+            started_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+            package_root: package_root.display().to_string(),
+            diff_file: None,
+            sql_statements: 0,
+            error: None,
+            databases: Vec::new(),
+            verification: None,
+        }
+    }
+
+    fn path(temp_sql_dir: &Path) -> PathBuf {
+        temp_sql_dir.join(sql::MIGRATION_REPORT_FILE)
+    }
+
+    fn write(&self, temp_sql_dir: &Path) {
+        let path = Self::path(temp_sql_dir);
+        let body = match serde_json::to_vec_pretty(self) {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "Failed to serialize database migration report"
+                );
+                return;
+            }
+        };
+        let temporary = temp_sql_dir.join(format!(".{}.tmp", sql::MIGRATION_REPORT_FILE));
+        if let Err(error) = fs::write(&temporary, body).and_then(|_| fs::rename(&temporary, &path))
+        {
+            warn!(
+                path = %path.display(),
+                error = %error,
+                "Failed to write database migration report"
+            );
+        }
+    }
+
+    fn mark(&mut self, temp_sql_dir: &Path, stage: &str) {
+        self.stage = stage.to_string();
+        self.updated_at = local_report_timestamp();
+        self.write(temp_sql_dir);
+    }
+
+    fn finish(&mut self, temp_sql_dir: &Path, status: &str, error: Option<String>) {
+        let now = local_report_timestamp();
+        self.status = status.to_string();
+        self.updated_at = now.clone();
+        self.finished_at = Some(now);
+        self.error = error;
+        self.write(temp_sql_dir);
+    }
+}
+
+fn added_table_names_from_diff(diff_sql: &str) -> Vec<String> {
+    diff_sql
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("-- Added table:")
+                .map(|name| name.trim().to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn render_no_diff_note(description: &str, databases: &[String]) -> String {
+    format!(
+        "-- No executable database schema differences detected.\n-- Generated at: {}\n-- Databases checked: {}\n-- Details: {}\n-- The live schema already matches the target schema templates; no DDL was executed.\n",
+        local_report_timestamp(),
+        databases.join(", "),
+        description
+    )
+}
+
+fn read_target_template_tables(
+    temp_sql_dir: &Path,
+    database: &str,
+) -> Result<DatabaseTemplateTables> {
+    let path = temp_sql_dir.join(format!("{database}_new.sql"));
+    let sql = fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read target schema template {}", path.display()))?;
+    let template = parse_schema_template(&sql)
+        .with_context(|| format!("Failed to parse target schema template {}", path.display()))?;
+    Ok(template.tables)
+}
+
+async fn verify_schema_matches_templates(
+    executor: &MySqlExecutor,
+    templates: &[(String, DatabaseTemplateTables)],
+) -> Result<SchemaVerificationReport> {
+    let mut report = SchemaVerificationReport::default();
+    for (database, tables) in templates {
+        let live = executor
+            .fetch_live_table_columns(database)
+            .await
+            .with_context(|| {
+                format!(
+                    "Post-migration verification could not read live schema for database `{database}`"
+                )
+            })?;
+        let mut table_names: Vec<&String> = tables.keys().collect();
+        table_names.sort();
+        for table_name in table_names {
+            let table = &tables[table_name];
+            match live.get(table_name) {
+                None => report
+                    .missing_tables
+                    .push(format!("{database}.{table_name}")),
+                Some(columns) => {
+                    report.checked_tables += 1;
+                    let mut column_names: Vec<&client_core::sql_diff::TableColumn> =
+                        table.columns.iter().collect();
+                    column_names.sort_by(|a, b| a.name.cmp(&b.name));
+                    for column in column_names {
+                        report.checked_columns += 1;
+                        if !columns.contains(&column.name) {
+                            report
+                                .missing_columns
+                                .push(format!("{database}.{table_name}.{}", column.name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report.passed = report.missing_tables.is_empty() && report.missing_columns.is_empty();
+    Ok(report)
+}
+
+async fn verify_and_archive_without_execution(
+    executor: &MySqlExecutor,
+    diff_sql_path: &Path,
+    temp_sql_dir: &Path,
+    report: &mut MigrationReport,
+    templates_for_verify: &[(String, DatabaseTemplateTables)],
+) -> Result<()> {
+    report.mark(temp_sql_dir, "verifying_schema");
+    let verification = match verify_schema_matches_templates(executor, templates_for_verify).await {
+        Ok(verification) => verification,
+        Err(error) => {
+            if let Ok(Some(path)) = archive_diff_sql_file(diff_sql_path, "failed").await {
+                report.diff_file = Some(path.display().to_string());
+            }
+            return Err(error);
+        }
+    };
+    let checked_tables = verification.checked_tables;
+    let checked_columns = verification.checked_columns;
+    let failure_message = if verification.passed {
+        None
+    } else {
+        Some(verification.failure_message())
+    };
+    report.verification = Some(verification);
+    if let Some(message) = failure_message {
+        if let Ok(Some(path)) = archive_diff_sql_file(diff_sql_path, "failed").await {
+            report.diff_file = Some(path.display().to_string());
+        }
+        report.mark(temp_sql_dir, "verification_failed");
+        return Err(anyhow::anyhow!(message));
+    }
+    info!(
+        checked_tables,
+        checked_columns, "✅ Post-migration schema verification passed (no executable diff)"
+    );
+    if let Some(path) = archive_diff_sql_file(diff_sql_path, "no_exec").await? {
+        report.diff_file = Some(path.display().to_string());
+    }
+    report.mark(temp_sql_dir, "verified_no_changes");
+    report.finish(temp_sql_dir, "succeeded", None);
+    Ok(())
 }
 
 /// legacy 迁移路径（包内无 mysql-schema-manifest.json 的旧包）：
@@ -1524,15 +1851,56 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
 
     // 创建临时SQL目录
     fs::create_dir_all(temp_sql_dir)?;
+    let report_path = MigrationReport::path(temp_sql_dir);
+    let workdir = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
     info!(
-        "📁 Creating temp SQL directory: {path}",
-        path = temp_sql_dir.display()
+        package_root = %package_root.display(),
+        workdir = %workdir,
+        report = %report_path.display(),
+        "📁 Creating temp SQL directory and starting database migration"
     );
+    let mut report = MigrationReport::new(package_root);
+    report.write(temp_sql_dir);
 
+    match execute_sql_diff_upgrade_inner(
+        executor,
+        package_root,
+        temp_sql_dir,
+        &diff_sql_path,
+        &mut report,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            report.finish(temp_sql_dir, "failed", Some(detail.clone()));
+            error!(
+                stage = %report.stage,
+                report = %report_path.display(),
+                error = %detail,
+                "❌ Database schema migration failed; diagnostic report saved"
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn execute_sql_diff_upgrade_inner(
+    executor: &MySqlExecutor,
+    package_root: &Path,
+    temp_sql_dir: &Path,
+    diff_sql_path: &Path,
+    report: &mut MigrationReport,
+) -> Result<()> {
     // 迁移计划：manifest v1（bootstrap → 授权 → 逐库 Live Diff）或 legacy 固定清单
+    report.mark(temp_sql_dir, "resolving_migration_plan");
     let migration_plan = resolve_migration_plan(package_root)?;
     let diff_result = match &migration_plan {
         MigrationPlan::Manifest(manifest) => {
+            report.mark(temp_sql_dir, "copying_schema_templates");
             // manifest 路径：留档各库模板副本；bootstrap/授权独立于表差异执行
             for schema in &manifest.schemas {
                 let source_path = package_root.join(&schema.path);
@@ -1552,6 +1920,7 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
                 );
             }
             info!("📊 Manifest migration: bootstrap → permissions → per-database Live Diff...");
+            report.mark(temp_sql_dir, "running_manifest_migration");
             let app_user = executor.app_user().unwrap_or_default();
             client_core::mysql_manifest::run_manifest_migration(
                 executor,
@@ -1562,10 +1931,47 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
             .await
             .context(t!("auto_upgrade_deploy.generate_live_diff_failed"))?
         }
-        MigrationPlan::Legacy => legacy_live_diff(temp_sql_dir, executor, package_root).await?,
+        MigrationPlan::Legacy => {
+            info!("📊 Legacy migration: fixed schema list → per-database Live Diff...");
+            report.mark(temp_sql_dir, "running_legacy_live_diff");
+            legacy_live_diff(temp_sql_dir, executor, package_root).await?
+        }
     };
 
-    info!(description = %diff_result.description, has_executable_sql = diff_result.has_executable_sql, has_warnings = diff_result.has_warnings, "📋 Difference generation completed");
+    report.mark(temp_sql_dir, "parsing_target_templates");
+    let mut templates_for_verify = Vec::with_capacity(diff_result.sections.len());
+    let mut database_reports = Vec::with_capacity(diff_result.sections.len());
+    for section in &diff_result.sections {
+        let tables = read_target_template_tables(temp_sql_dir, &section.database)?;
+        let template_tables = tables.len();
+        let template_columns = tables.values().map(|table| table.columns.len()).sum();
+        let added_tables = added_table_names_from_diff(&section.diff_sql);
+        let changes = section.stats.summary();
+        info!(
+            database = %section.database,
+            template_tables,
+            template_columns,
+            changes = %changes,
+            added_tables = ?added_tables,
+            "📊 Database schema diff summary"
+        );
+        database_reports.push(MigrationDbReport {
+            database: section.database.clone(),
+            template_tables,
+            template_columns,
+            changes,
+            added_tables,
+        });
+        templates_for_verify.push((section.database.clone(), tables));
+    }
+    report.databases = database_reports;
+    report.mark(temp_sql_dir, "live_diff_generated");
+    info!(
+        description = %diff_result.description,
+        has_executable_sql = diff_result.has_executable_sql,
+        has_warnings = diff_result.has_warnings,
+        "📋 Difference generation completed"
+    );
 
     // 逐库保存在线架构快照（SHOW CREATE TABLE 原文）
     for section in &diff_result.sections {
@@ -1578,12 +1984,25 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
         );
     }
 
-    // 保存差异SQL文件（无论是否有可执行SQL，都保存以便查看）
-    fs::write(&diff_sql_path, &diff_result.diff_sql)
+    // 保存差异SQL文件（无论是否有可执行SQL，都保存以便查看）。
+    // 无差异时也写入说明注释，避免留下一份 0 字节的 no_exec 文件让人误以为生成失败。
+    let database_names: Vec<String> = diff_result
+        .sections
+        .iter()
+        .map(|section| section.database.clone())
+        .collect();
+    let diff_content = if diff_result.diff_sql.trim().is_empty() {
+        render_no_diff_note(&diff_result.description, &database_names)
+    } else {
+        diff_result.diff_sql.clone()
+    };
+    fs::write(diff_sql_path, &diff_content)
         .context(t!("auto_upgrade_deploy.save_diff_sql_failed"))?;
+    report.mark(temp_sql_dir, "diff_written");
     info!(
-        "📄 Diff SQL file saved: {path}",
-        path = diff_sql_path.display()
+        path = %diff_sql_path.display(),
+        bytes = diff_content.len(),
+        "📄 Diff SQL file saved"
     );
 
     // 判断差异类型并输出相应提示
@@ -1595,11 +2014,20 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
             info!("💡 Manual changes are listed in the diff file");
         } else {
             // 情况2：完全没有差异（既没有可执行SQL，也没有警告）
-            info!("📄 No database schema differences; no upgrade required");
+            info!(
+                databases = ?database_names,
+                "📄 No database schema differences; applied schema already matches target templates"
+            );
         }
 
-        // 统一归档差异SQL文件
-        archive_diff_sql_file(&diff_sql_path, "no_exec").await?;
+        verify_and_archive_without_execution(
+            executor,
+            diff_sql_path,
+            temp_sql_dir,
+            report,
+            &templates_for_verify,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1617,7 +2045,14 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
     if executable_lines.is_empty() {
         // 虽然 has_executable_sql 为 true，但实际没有可执行的SQL（可能是逻辑错误）
         warn!("⚠️ Difference detected but no executable SQL statements");
-        archive_diff_sql_file(&diff_sql_path, "no_exec").await?;
+        verify_and_archive_without_execution(
+            executor,
+            diff_sql_path,
+            temp_sql_dir,
+            report,
+            &templates_for_verify,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1635,24 +2070,66 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
         warn!("📄 See details: {path}", path = diff_sql_path.display());
     }
 
+    report.mark(temp_sql_dir, "executing_diff_sql");
     info!("🚀 Starting one-pass diff SQL execution");
     match executor.execute_diff_sql_once(&diff_result.diff_sql).await {
         Ok(results) => {
+            report.sql_statements = results.len();
+            report.mark(temp_sql_dir, "diff_executed");
             info!(
                 executed_statements = results.len(),
-                "✅ Database upgraded successfully"
+                "✅ Diff SQL statements executed successfully"
             );
             for result in results {
                 info!("  {}", result);
             }
 
+            report.mark(temp_sql_dir, "verifying_schema");
+            let verification =
+                match verify_schema_matches_templates(executor, &templates_for_verify).await {
+                    Ok(verification) => verification,
+                    Err(error) => {
+                        if let Ok(Some(path)) = archive_diff_sql_file(diff_sql_path, "failed").await
+                        {
+                            report.diff_file = Some(path.display().to_string());
+                        }
+                        return Err(error);
+                    }
+                };
+            let checked_tables = verification.checked_tables;
+            let checked_columns = verification.checked_columns;
+            let failure_message = if verification.passed {
+                None
+            } else {
+                Some(verification.failure_message())
+            };
+            report.verification = Some(verification);
+            if let Some(message) = failure_message {
+                if let Ok(Some(path)) = archive_diff_sql_file(diff_sql_path, "failed").await {
+                    report.diff_file = Some(path.display().to_string());
+                }
+                report.mark(temp_sql_dir, "verification_failed");
+                return Err(anyhow::anyhow!(message));
+            }
+            info!(
+                checked_tables,
+                checked_columns,
+                "✅ Post-migration schema verification passed; target tables and columns exist"
+            );
+
             // 归档已执行的差异SQL文件
-            archive_diff_sql_file(&diff_sql_path, "executed").await?;
+            if let Some(path) = archive_diff_sql_file(diff_sql_path, "executed").await? {
+                report.diff_file = Some(path.display().to_string());
+            }
+            report.mark(temp_sql_dir, "verified");
+            report.finish(temp_sql_dir, "succeeded", None);
         }
         Err(e) => {
-            error!(error = %e, "❌ Database upgrade failed");
+            error!(error = %e, "❌ Database upgrade failed; inspect the failed diff SQL file and migration report");
             // 归档执行失败的差异SQL文件
-            archive_diff_sql_file(&diff_sql_path, "failed").await?;
+            if let Ok(Some(path)) = archive_diff_sql_file(diff_sql_path, "failed").await {
+                report.diff_file = Some(path.display().to_string());
+            }
             return Err(e);
         }
     }
@@ -1953,7 +2430,9 @@ pub async fn run_offline_deploy(
 #[cfg(test)]
 mod tests {
     use super::{
-        OnlineEnvPreserve, UpgradeStrategy, offline_package_channel, validate_offline_archive_sql,
+        MigrationReport, OnlineEnvPreserve, SchemaVerificationReport, UpgradeStrategy,
+        added_table_names_from_diff, offline_package_channel, render_no_diff_note,
+        validate_offline_archive_sql,
     };
     use anyhow::{Context, Result};
     use client_core::config::DockerChannel;
@@ -3608,5 +4087,68 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn added_table_names_are_extracted_from_diff_comments() {
+        let diff = "-- Database schema diff SQL\n\
+                    -- Added table: calendar_event\n\
+                    CREATE TABLE `calendar_event` (id INT);\n\
+                    -- Modified table: user\n\
+                    -- Added table: calendar_event_participant\n";
+        assert_eq!(
+            added_table_names_from_diff(diff),
+            vec!["calendar_event", "calendar_event_participant"]
+        );
+    }
+
+    #[test]
+    fn empty_diff_archive_note_is_self_explanatory() {
+        let note = render_no_diff_note(
+            "agent_platform: 无变更",
+            &["agent_platform".to_string(), "nuwax_im".to_string()],
+        );
+        assert!(note.contains("No executable database schema differences detected"));
+        assert!(note.contains("Databases checked: agent_platform, nuwax_im"));
+        assert!(note.contains("target schema templates"));
+    }
+
+    #[test]
+    fn migration_report_is_written_and_updated_at_each_stage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut report = MigrationReport::new(Path::new("/tmp/package/docker"));
+        report.write(directory.path());
+        let path = directory
+            .path()
+            .join(client_core::constants::sql::MIGRATION_REPORT_FILE);
+        let started: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(started["status"], "running");
+        assert_eq!(started["stage"], "preparing");
+
+        report.mark(directory.path(), "live_diff_generated");
+        report.finish(directory.path(), "succeeded", None);
+        let finished: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(finished["status"], "succeeded");
+        assert_eq!(finished["stage"], "live_diff_generated");
+        assert!(finished["finished_at"].is_string());
+        assert!(finished["error"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn verification_failure_message_lists_missing_objects() {
+        let report = SchemaVerificationReport {
+            passed: false,
+            checked_tables: 10,
+            checked_columns: 20,
+            missing_tables: vec!["agent_platform.calendar_event".to_string()],
+            missing_columns: vec!["agent_platform.user.local_id".to_string()],
+        };
+        let message = report.failure_message();
+        assert!(message.contains("1 missing table(s)"));
+        assert!(message.contains("1 missing column(s)"));
+        assert!(message.contains("agent_platform.calendar_event"));
+        assert!(message.contains("agent_platform.user.local_id"));
+        assert!(message.contains("migration_report.json"));
     }
 }

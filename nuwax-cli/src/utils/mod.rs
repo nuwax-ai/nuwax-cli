@@ -438,26 +438,50 @@ fn patch_critical_files(archive: &mut zip::ZipArchive<std::fs::File>) -> Result<
 /// - 默认输出到stderr，避免与程序输出混淆
 /// - 终端输出简洁格式，文件输出详细格式
 pub fn setup_logging(verbose: bool) {
-    #[allow(unused_imports)]
-    use tracing_subscriber::{EnvFilter, fmt, util::SubscriberInitExt};
+    let _ = setup_logging_with_deploy_log(verbose, None);
+}
+
+/// 设置日志记录系统；当 `deploy_log` 为 `Some(path)` 时，在保留终端简洁输出的同时，
+/// 把完整日志（含时间戳、模块路径、线程名和行号）写入该文件，供升级部署失败后排查。
+///
+/// 优先级：
+/// 1. `DUCK_LOG_FILE`：保持旧行为（只写指定文件）；
+/// 2. `deploy_log`：stderr + 归档文件双写；
+/// 3. 仅 stderr。
+///
+/// 返回实际启用的归档日志路径（未能打开时返回 None，不影响正常输出）。
+pub fn setup_logging_with_deploy_log(
+    verbose: bool,
+    deploy_log: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    use tracing_subscriber::{EnvFilter, fmt, prelude::*, util::SubscriberInitExt};
 
     // 根据verbose参数和环境变量确定日志级别
     let default_level = if verbose { "debug" } else { "info" };
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_level))
-        // 过滤掉第三方库的详细日志，减少噪音
-        .add_directive("reqwest=warn".parse().unwrap())
-        .add_directive("tokio=warn".parse().unwrap())
-        .add_directive("hyper=warn".parse().unwrap());
+    let mut env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    // 过滤掉第三方库的详细日志，减少噪音
+    for directive in ["reqwest=warn", "tokio=warn", "hyper=warn"] {
+        if let Ok(parsed) = directive.parse() {
+            env_filter = env_filter.add_directive(parsed);
+        }
+    }
 
     // 检查环境变量，决定是否输出到文件
     if let Ok(log_file) = std::env::var("DUCK_LOG_FILE") {
         // 输出到文件 - 使用详细格式便于调试
-        let file = std::fs::OpenOptions::new()
+        let file = match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log_file)
-            .expect("Failed to create log file");
+            .open(&log_file)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("Failed to open DUCK_LOG_FILE {log_file}: {error}");
+                return None;
+            }
+        };
+        let path = std::path::PathBuf::from(&log_file);
 
         fmt()
             .with_env_filter(env_filter)
@@ -466,20 +490,55 @@ pub fn setup_logging(verbose: bool) {
             .with_thread_names(true)
             .with_line_number(true)
             .init();
-    } else {
-        // 输出到终端 - 使用简洁格式，用户友好
-        // 日志走 stderr：stdout 留给数据（如 device-info --json 的机器可读输出），
-        // 管道 `nuwax-cli device-info --json | jq` 才不会被日志行污染
-        fmt()
-            .with_env_filter(env_filter)
-            .with_target(false) // 不显示模块路径
-            .with_thread_names(false) // 不显示线程名
-            .with_line_number(false) // 不显示行号
-            .without_time() // 不显示时间戳
-            .compact() // 使用紧凑格式
-            .with_writer(std::io::stderr)
-            .init();
+        return Some(path);
     }
+
+    let stderr_layer = fmt::layer()
+        .with_target(false) // 不显示模块路径
+        .with_thread_names(false) // 不显示线程名
+        .with_line_number(false) // 不显示行号
+        .without_time() // 不显示时间戳
+        .compact() // 使用紧凑格式
+        .with_writer(std::io::stderr);
+
+    if let Some(path) = deploy_log {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let file_layer = fmt::layer()
+                    .with_target(true)
+                    .with_thread_names(true)
+                    .with_line_number(true)
+                    .with_ansi(false)
+                    .with_writer(file);
+                // 终端保持紧凑输出，归档文件保留完整上下文和时间戳。
+                tracing_subscriber::registry()
+                    .with(env_filter)
+                    .with(stderr_layer)
+                    .with(file_layer)
+                    .init();
+                return Some(path);
+            }
+            Err(error) => {
+                eprintln!(
+                    "Warning: failed to open deployment log file {}: {error}; continuing with terminal output only",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // 输出到终端 - 使用简洁格式，用户友好
+    // 日志走 stderr：stdout 留给数据（如 device-info --json 的机器可读输出），
+    // 管道 `nuwax-cli device-info --json | jq` 才不会被日志行污染
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(stderr_layer)
+        .init();
+    None
 }
 
 /// 为库使用提供的简化日志初始化

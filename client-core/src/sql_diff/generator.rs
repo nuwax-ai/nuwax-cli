@@ -162,8 +162,23 @@ pub async fn generate_live_schema_diff_multi(
                     "Failed to fetch online schema for database `{database}`: {e}"
                 ))
             })?;
+        info!(
+            database,
+            live_tables = live_tables.len(),
+            target_tables = template.tables.len(),
+            "Fetched live schema for database"
+        );
 
         let (diff_sql, stats) = generate_mysql_diff(&live_tables, &template.tables)?;
+        info!(
+            database,
+            live_tables = live_tables.len(),
+            target_tables = template.tables.len(),
+            changes = %stats.summary(),
+            executable = stats.has_executable_operations(),
+            warnings = stats.has_warnings(),
+            "Live schema diff generated for database"
+        );
         sections.push(DbSectionResult {
             database: database.to_string(),
             diff_sql,

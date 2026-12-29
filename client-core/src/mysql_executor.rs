@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use docker_compose_types as dct;
 use mysql_async::prelude::*;
 use mysql_async::{OptsBuilder, Pool, Row, from_row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// MySQL容器异步差异SQL执行器
@@ -431,6 +431,34 @@ impl MySqlExecutor {
         let mut conn = self.pool.get_conn().await?;
         let rows: Vec<String> = conn.exec(sql, (param,)).await?;
         Ok(rows)
+    }
+
+    /// 抓取指定库在线基表与列名集合（不解析 SHOW CREATE TABLE，仅用于迁移后校验；
+    /// 避免把校验阶段的失败和在线 DDL 解析器耦合，并排除同名 VIEW）。
+    pub async fn fetch_live_table_columns(
+        &self,
+        schema: &str,
+    ) -> Result<HashMap<String, HashSet<String>>, anyhow::Error> {
+        let mut conn = self.pool.get_conn().await?;
+        let rows: Vec<Row> = conn
+            .exec(
+                r#"SELECT c.TABLE_NAME, c.COLUMN_NAME
+                    FROM INFORMATION_SCHEMA.COLUMNS c
+                    INNER JOIN INFORMATION_SCHEMA.TABLES t
+                      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
+                     AND t.TABLE_NAME = c.TABLE_NAME
+                     AND t.TABLE_TYPE = 'BASE TABLE'
+                    WHERE c.TABLE_SCHEMA = ?
+                    ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"#,
+                (schema,),
+            )
+            .await?;
+        let mut tables: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (table, column): (String, String) = from_row(row);
+            tables.entry(table).or_default().insert(column);
+        }
+        Ok(tables)
     }
 
     /// 在同一连接的专用会话中执行权限语句（F04，与部署 permissions 脚本语义等价）：
