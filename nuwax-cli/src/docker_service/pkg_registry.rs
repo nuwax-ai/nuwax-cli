@@ -10,6 +10,12 @@ use rust_i18n::t;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+/// Python 解释器镜像服务（软件包 ≥ 0.1.541 的 compose 才有；复用 Pingap 的 directory 插件做静态文件服务，
+/// 客户端用 `UV_PYTHON_INSTALL_MIRROR=http://<私服>:<端口>` 让 uv 从这里下载 Python）
+const PYTHON_MIRROR_SERVICE: &str = "python-mirror";
+/// 与软件包 compose 的默认端口一致（`${PYTHON_MIRROR_PORT:-3142}`）
+const PYTHON_MIRROR_DEFAULT_PORT: u16 = 3142;
+
 /// 私服 compose 项目句柄
 pub struct PkgRegistry {
     root: PathBuf,
@@ -66,11 +72,49 @@ impl PkgRegistry {
         self.env_value("REGISTRY_INGRESS").as_deref() == Some("pingap")
     }
 
-    /// 需要启动的服务列表（可选 pingap）
+    /// compose 文件里是否定义了某个顶层服务（服务名在文件里缩进两个空格：`  python-mirror:`）。
+    /// 用来判断已安装软件包的能力：老软件包的 compose 没有新服务，不能把它加进启动列表。
+    fn compose_has_service(compose: &str, name: &str) -> bool {
+        compose.lines().any(|line| {
+            line.strip_prefix("  ")
+                .is_some_and(|rest| rest.starts_with(&format!("{name}:")))
+        })
+    }
+
+    /// 是否启用 Python 解释器镜像服务（uv `python install` 的静态文件服务）：
+    /// 软件包 ≥ 0.1.541 的 compose 才有 `python-mirror` 服务，且 `.env.offline` 没有用
+    /// `REGISTRY_PYTHON_MIRROR_ENABLED=false|0|no|off` 显式关闭。
+    fn python_mirror_enabled_in(compose: &str, flag: Option<&str>) -> bool {
+        if !Self::compose_has_service(compose, PYTHON_MIRROR_SERVICE) {
+            return false;
+        }
+        let disabled = ["false", "0", "no", "off"];
+        !flag.is_some_and(|v| disabled.contains(&v.trim().to_ascii_lowercase().as_str()))
+    }
+
+    pub fn python_mirror_enabled(&self) -> bool {
+        let compose = std::fs::read_to_string(self.compose_path()).unwrap_or_default();
+        Self::python_mirror_enabled_in(
+            &compose,
+            self.env_value("REGISTRY_PYTHON_MIRROR_ENABLED").as_deref(),
+        )
+    }
+
+    /// Python 解释器镜像对外端口（`.env.offline` 的 `PYTHON_MIRROR_PORT`，默认与 compose 一致：3142）
+    pub fn python_mirror_port(&self) -> u16 {
+        self.env_value("PYTHON_MIRROR_PORT")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(PYTHON_MIRROR_DEFAULT_PORT)
+    }
+
+    /// 需要启动的服务列表（可选 pingap 入口、可选 python-mirror）
     fn service_names(&self) -> Vec<String> {
         let mut names = vec!["verdaccio".to_string(), "devpi".to_string()];
         if self.ingress_enabled() {
             names.push("pingap".to_string());
+        }
+        if self.python_mirror_enabled() {
+            names.push(PYTHON_MIRROR_SERVICE.to_string());
         }
         names
     }
@@ -187,5 +231,56 @@ impl PkgRegistry {
                 path = tar.display()
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEW_COMPOSE: &str = "services:\n  verdaccio:\n    image: v\n  devpi:\n    image: d\n  python-mirror:\n    image: p\n";
+    const OLD_COMPOSE: &str = "services:\n  verdaccio:\n    image: v\n  devpi:\n    image: d\n  pingap:\n    profiles: [ingress]\n";
+
+    #[test]
+    fn python_mirror_requires_the_service_in_the_bundle_compose() {
+        // 老软件包（0.1.520 及以前）的 compose 没有该服务：无论开关如何都不能启动它
+        assert!(!PkgRegistry::python_mirror_enabled_in(
+            OLD_COMPOSE,
+            Some("true")
+        ));
+        assert!(!PkgRegistry::python_mirror_enabled_in("", Some("true")));
+        assert!(!PkgRegistry::python_mirror_enabled_in(OLD_COMPOSE, None));
+    }
+
+    #[test]
+    fn python_mirror_switch_defaults_to_on_and_honours_disable_values() {
+        assert!(
+            PkgRegistry::python_mirror_enabled_in(NEW_COMPOSE, None),
+            "未设置时默认启用"
+        );
+        assert!(PkgRegistry::python_mirror_enabled_in(
+            NEW_COMPOSE,
+            Some("true")
+        ));
+        for off in ["false", "FALSE", "0", "no", "Off", " false "] {
+            assert!(
+                !PkgRegistry::python_mirror_enabled_in(NEW_COMPOSE, Some(off)),
+                "{off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compose_service_detection_matches_top_level_service_only() {
+        assert!(PkgRegistry::compose_has_service(
+            NEW_COMPOSE,
+            "python-mirror"
+        ));
+        assert!(!PkgRegistry::compose_has_service(NEW_COMPOSE, "python"));
+        // 名字作为前缀出现在别的服务下（更深的缩进）不算
+        assert!(!PkgRegistry::compose_has_service(
+            "services:\n  devpi:\n    python-mirror: x\n",
+            "python-mirror"
+        ));
     }
 }

@@ -1324,6 +1324,8 @@ pkg_registry:
     applied_compose_files: "  Compose files: %{files} (%{count} place(s))"
     applied_mode_urls: "  mode: %{mode}  URLs: %{npm_url} (npm) / %{pypi_url} (PyPI)"
     applied_ca_cert: "  CA certificate path (inside the platform/sandbox containers): %{path}"
+    applied_python_mirror: "  Python interpreter mirror (uv): %{url}  → UV_PYTHON_INSTALL_MIRROR injected"
+    status_python_mirror: "  Python interpreter mirror (uv): http://<host>:%{port}  (UV_PYTHON_INSTALL_MIRROR)"
     applied_files: "  updated files: %{env} (env/config), %{rcoder}"
     applied_next_step: "  Next, restart rcoder for the change to take effect: cd %{dir} && docker compose up -d rcoder"
   cmd:
@@ -1442,6 +1444,7 @@ pkg_registry:
     status_title: "Package registry status (project=%{project}, mode=%{mode}):"
     https_enabled: "  HTTPS ingress: Pingap enabled (tls_mode=%{mode})"
     https_disabled: "  HTTPS ingress: not enabled (REGISTRY_INGRESS=%{ingress})"
+    python_mirror_status: "  Python interpreters (uv): http://127.0.0.1:%{port}  (client: export UV_PYTHON_INSTALL_MIRROR=http://<host>:%{port})"
     cache_data: "Cached data: %{npm} npm packages / %{devpi} devpi files (%{wheels} wheels)"
     cache_data_missing: "Cached data: not imported or not initialized yet"
     backups_count: "Data backups: %{count} (in %{path})"

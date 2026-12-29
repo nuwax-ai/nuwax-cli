@@ -588,6 +588,7 @@ fn build_env_lines_for(
     pypi_url: &str,
     mode: &str,
     ca_cert_path: Option<&str>,
+    python_mirror_url: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     // 与 K8s chart packagesRegistry.clientTimeouts 默认值保持一致
     let (npm_retries, npm_timeout, pip_retries, pip_timeout, uv_timeout) = if mode == "online" {
@@ -622,6 +623,10 @@ fn build_env_lines_for(
         lines.push(("SSL_CERT_FILE", ca.trim().to_string()));
         lines.push(("UV_NATIVE_TLS", "1".to_string()));
     }
+    // Python 解释器镜像（软件包 ≥ 0.1.541 的 python-mirror 服务）：uv 据此不再访问 GitHub 下载 Python
+    if let Some(url) = python_mirror_url.filter(|s| !s.trim().is_empty()) {
+        lines.push(("UV_PYTHON_INSTALL_MIRROR", url.trim().to_string()));
+    }
     lines
 }
 
@@ -634,7 +639,7 @@ fn build_env_lines(
 ) -> Vec<(&'static str, String)> {
     let index = format!("http://{host}:{pypi_port}/root/pypi/+simple/");
     let npm = format!("http://{host}:{npm_port}");
-    build_env_lines_for(&npm, &index, mode, None)
+    build_env_lines_for(&npm, &index, mode, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -799,6 +804,15 @@ pub fn run_env(
                 .unwrap_or_else(|| format!("http://{stored_host}:{pypi_port}/root/pypi/+simple/"));
             println!("  npm/pnpm: {stored_npm}");
             println!("  pip/uv  : {stored_pypi}");
+            if reg.python_mirror_enabled() {
+                println!(
+                    "{}",
+                    t!(
+                        "pkg_registry.env.status_python_mirror",
+                        port = reg.python_mirror_port()
+                    )
+                );
+            }
             if let Some(ca) =
                 env_value(&env_path, "PACKAGES_REGISTRY_CA_CERT_PATH").filter(|s| !s.is_empty())
             {
@@ -858,7 +872,17 @@ pub fn run_env(
         bail!("{}", t!("pkg_registry.env.invalid_ca_cert_path", path = ca));
     }
 
-    let env_lines = build_env_lines_for(&npm_url, &pypi_url, &mode, ca_cert_path);
+    // Python 解释器镜像：已安装的软件包带 python-mirror 服务且未关闭时注入（与 npm/PyPI 同一台私服主机）。
+    // 只显式传了 --npm-url/--pypi-url 且没有已记录主机时 host 为空，拼不出地址，不注入。
+    let python_mirror_url = (reg.python_mirror_enabled() && !host.is_empty())
+        .then(|| format!("http://{host}:{}", reg.python_mirror_port()));
+    let env_lines = build_env_lines_for(
+        &npm_url,
+        &pypi_url,
+        &mode,
+        ca_cert_path,
+        python_mirror_url.as_deref(),
+    );
     let mut env_block: Vec<String> = vec![
         "PACKAGES_REGISTRY_ENABLED=true".to_string(),
         format!("PACKAGES_REGISTRY_MODE={mode}"),
@@ -916,6 +940,12 @@ pub fn run_env(
         println!(
             "{}",
             t!("pkg_registry.env.applied_ca_cert", path = ca.trim())
+        );
+    }
+    if let Some(url) = python_mirror_url.as_deref() {
+        println!(
+            "{}",
+            t!("pkg_registry.env.applied_python_mirror", url = url)
         );
     }
     println!(
@@ -986,9 +1016,11 @@ mod tests {
             "https://pypi.pkg.example.internal/root/pypi/+simple/",
             "offline",
             Some("/etc/ssl/certs/nuwax-corp-ca.pem"),
+            None,
         );
         let map: std::collections::HashMap<_, _> = lines.iter().cloned().collect();
         assert!(!map.contains_key("PIP_TRUSTED_HOST"));
+        assert!(!map.contains_key("UV_PYTHON_INSTALL_MIRROR"));
         assert_eq!(
             map.get("npm_config_registry").map(String::as_str),
             Some("https://npm.pkg.example.internal")
@@ -1023,8 +1055,25 @@ mod tests {
             "http://pypi.internal:3141/root/pypi/+simple/",
             "online",
             None,
+            Some(" http://10.0.0.5:3142 "),
         );
         let map: std::collections::HashMap<_, _> = lines.iter().cloned().collect();
+        // Python 解释器镜像地址去空白后注入；空白地址不注入
+        assert_eq!(
+            map.get("UV_PYTHON_INSTALL_MIRROR").map(String::as_str),
+            Some("http://10.0.0.5:3142")
+        );
+        assert!(
+            !build_env_lines_for(
+                "http://a:4873",
+                "http://a:3141/x/",
+                "online",
+                None,
+                Some("   ")
+            )
+            .iter()
+            .any(|(k, _)| *k == "UV_PYTHON_INSTALL_MIRROR")
+        );
         assert_eq!(
             map.get("PIP_TRUSTED_HOST").map(String::as_str),
             Some("pypi.internal")

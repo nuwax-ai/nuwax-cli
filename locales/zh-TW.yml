@@ -1324,6 +1324,8 @@ pkg_registry:
     applied_compose_files: "  Compose 檔案: %{files} (%{count} 處)"
     applied_mode_urls: "  模式: %{mode}  存取位址: %{npm_url} (npm) / %{pypi_url} (PyPI)"
     applied_ca_cert: "  CA 憑證路徑（平台/沙箱容器內）: %{path}"
+    applied_python_mirror: "  Python 直譯器鏡像(uv): %{url}  → 已注入 UV_PYTHON_INSTALL_MIRROR"
+    status_python_mirror: "  Python 直譯器鏡像(uv): http://<host>:%{port}  (UV_PYTHON_INSTALL_MIRROR)"
     applied_files: "  已更新檔案: %{env} (env/設定), %{rcoder}"
     applied_next_step: "  下一步請重啟 rcoder 使設定生效: cd %{dir} && docker compose up -d rcoder"
   cmd:
@@ -1442,6 +1444,7 @@ pkg_registry:
     status_title: "包私服狀態 (project=%{project}, mode=%{mode}):"
     https_enabled: "  HTTPS 入口: Pingap 已啟用 (tls_mode=%{mode})"
     https_disabled: "  HTTPS 入口: 未啟用（REGISTRY_INGRESS=%{ingress}）"
+    python_mirror_status: "  Python 直譯器鏡像(uv): http://127.0.0.1:%{port}  （用戶端: export UV_PYTHON_INSTALL_MIRROR=http://<host>:%{port}）"
     cache_data: "快取資料: npm 包 %{npm} / devpi 檔案 %{devpi}（wheel %{wheels}）"
     cache_data_missing: "快取資料: 尚未匯入或未初始化"
     backups_count: "資料備份: %{count} 份（%{path}）"

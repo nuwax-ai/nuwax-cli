@@ -2416,6 +2416,16 @@ async fn status() -> Result<()> {
     );
     println!("  npm/pnpm : http://127.0.0.1:{verd}");
     println!("  pip/uv   : http://127.0.0.1:{pypi}/root/pypi/+simple/");
+    let python_mirror = reg.python_mirror_enabled();
+    if python_mirror {
+        println!(
+            "{}",
+            t!(
+                "pkg_registry.cmd.python_mirror_status",
+                port = reg.python_mirror_port()
+            )
+        );
+    }
     let ingress = env_map
         .get("REGISTRY_INGRESS")
         .map(String::as_str)
@@ -2447,6 +2457,10 @@ async fn status() -> Result<()> {
     }
     for s in &services {
         if s.name == "pingap" && ingress != "pingap" {
+            continue;
+        }
+        // 关闭了 Python 解释器镜像（或老软件包没有该服务）时，不列出一个永远停着的容器
+        if s.name == "python-mirror" && !python_mirror {
             continue;
         }
         println!("  {:<10} {:?}  {}", s.name, s.status, s.image);
