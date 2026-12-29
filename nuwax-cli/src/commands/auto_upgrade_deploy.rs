@@ -429,7 +429,7 @@ async fn run_staged_deployment(
     // Once it is connectable, always perform idempotent bootstrap/Live Diff:
     // an empty host directory or a custom data mount cannot justify skipping it.
     info!("🔄 MySQL is connectable; applying live schema differences before applications start");
-    execute_sql_diff_upgrade(&executor, &context.package_root).await?;
+    execute_sql_diff_upgrade(&executor, &context.package_root, &[]).await?;
 
     let startup_layers = docker_manager.get_compose_startup_layers(&mysql_stage)?;
     for layer in startup_layers {
@@ -508,6 +508,46 @@ fn resolve_migration_plan(docker_root: &Path) -> Result<MigrationPlan> {
         "📦 mysql-schema-manifest v1 loaded"
     );
     Ok(MigrationPlan::Manifest(Box::new(manifest)))
+}
+
+fn parse_manual_schema_files(
+    files: &[PathBuf],
+) -> Result<Vec<(PathBuf, String, client_core::sql_diff::SchemaTemplate)>> {
+    let mut seen_databases: std::collections::HashMap<String, PathBuf> =
+        std::collections::HashMap::new();
+    let mut parsed = Vec::with_capacity(files.len());
+    for path in files {
+        if !path.is_file() {
+            anyhow::bail!("Manual schema SQL file not found: {}", path.display());
+        }
+        let sql = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read manual schema SQL file {}", path.display()))?;
+        let template = parse_schema_template(&sql)
+            .with_context(|| format!("Invalid manual schema SQL file {}", path.display()))?;
+        if let Some(previous) = seen_databases.insert(template.database.clone(), path.clone()) {
+            anyhow::bail!(
+                "Manual schema SQL files target the same database `{}`: {} and {}",
+                template.database,
+                previous.display(),
+                path.display()
+            );
+        }
+        parsed.push((path.clone(), sql, template));
+    }
+    Ok(parsed)
+}
+
+fn validate_manual_schema_files(files: &[PathBuf]) -> Result<()> {
+    let parsed = parse_manual_schema_files(files)?;
+    info!(
+        files = parsed.len(),
+        databases = ?parsed
+            .iter()
+            .map(|(_, _, template)| template.database.as_str())
+            .collect::<Vec<_>>(),
+        "Manual schema SQL files validated"
+    );
+    Ok(())
 }
 
 /// 读取包内交付清单（DELIVERY_MANIFEST.json v1）。
@@ -937,6 +977,7 @@ fn env_snapshot_for_strategy(
 /// 不下载/解压/替换部署包，也不重启应用服务。
 async fn run_sync_mysql(
     app: &mut CliApp,
+    sql_files: Vec<PathBuf>,
     config_file: Option<PathBuf>,
     project_name: Option<String>,
 ) -> Result<()> {
@@ -960,12 +1001,17 @@ async fn run_sync_mysql(
             docker_manager.get_env_file().display()
         );
     }
-    // 先校验当前 package 内 manifest/schema 文件，缺文件或模板损坏时不要触碰 MySQL。
-    resolve_migration_plan(&context.package_root)
-        .context("Currently installed schema templates are invalid or incomplete")?;
+    // 先校验目标 schema 来源，缺文件或模板损坏时不要触碰 MySQL。
+    if sql_files.is_empty() {
+        resolve_migration_plan(&context.package_root)
+            .context("Currently installed schema templates are invalid or incomplete")?;
+    } else {
+        validate_manual_schema_files(&sql_files)?;
+    }
     info!(
         installed_version = %app.config.get_docker_versions(),
         package_root = %context.package_root.display(),
+        manual_sql_files = ?sql_files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
         "Synchronizing MySQL schema for the currently installed deployment"
     );
     warn!(
@@ -993,9 +1039,9 @@ async fn run_sync_mysql(
     .context("MySQL did not become connectable for schema synchronization")?;
     info!(
         package_root = %context.package_root.display(),
-        "Applying MySQL schema differences from the currently installed package; application services are left running"
+        "Applying MySQL schema differences; application services are left running"
     );
-    execute_sql_diff_upgrade(&executor, &context.package_root).await?;
+    execute_sql_diff_upgrade(&executor, &context.package_root, &sql_files).await?;
     info!(
         "✅ MySQL schema synchronization completed; diagnostic report: {}/{}",
         sql::TEMP_SQL_DIR,
@@ -1032,9 +1078,13 @@ pub async fn handle_auto_upgrade_deploy_command(
             info!("Show auto-upgrade deployment status");
             show_status(app).await
         }
-        AutoUpgradeDeployCommand::SyncMysql { config, project } => {
+        AutoUpgradeDeployCommand::SyncMysql {
+            sql_files,
+            config,
+            project,
+        } => {
             info!("🔄 Starting MySQL schema synchronization (no redeploy)...");
-            run_sync_mysql(app, config, project).await
+            run_sync_mysql(app, sql_files, config, project).await
         }
         AutoUpgradeDeployCommand::OfflineDeploy {
             archive,
@@ -1575,6 +1625,8 @@ struct MigrationReport {
     updated_at: String,
     finished_at: Option<String>,
     package_root: String,
+    schema_source: String,
+    manual_sql_files: Vec<String>,
     diff_file: Option<String>,
     sql_statements: usize,
     error: Option<String>,
@@ -1583,7 +1635,7 @@ struct MigrationReport {
 }
 
 impl MigrationReport {
-    fn new(package_root: &Path) -> Self {
+    fn new(package_root: &Path, manual_sql_files: &[PathBuf]) -> Self {
         let now = local_report_timestamp();
         Self {
             schema_version: 1,
@@ -1593,6 +1645,15 @@ impl MigrationReport {
             updated_at: now,
             finished_at: None,
             package_root: package_root.display().to_string(),
+            schema_source: if manual_sql_files.is_empty() {
+                "installed_package".to_string()
+            } else {
+                "manual_sql_files".to_string()
+            },
+            manual_sql_files: manual_sql_files
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
             diff_file: None,
             sql_statements: 0,
             error: None,
@@ -1803,7 +1864,11 @@ async fn legacy_live_diff(
     Ok(diff_result)
 }
 
-async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path) -> Result<()> {
+async fn execute_sql_diff_upgrade(
+    executor: &MySqlExecutor,
+    package_root: &Path,
+    manual_sql_files: &[PathBuf],
+) -> Result<()> {
     let temp_sql_dir = Path::new(sql::TEMP_SQL_DIR);
     let diff_sql_path = temp_sql_dir.join(sql::DIFF_SQL_FILE);
 
@@ -1861,12 +1926,13 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
         report = %report_path.display(),
         "📁 Creating temp SQL directory and starting database migration"
     );
-    let mut report = MigrationReport::new(package_root);
+    let mut report = MigrationReport::new(package_root, manual_sql_files);
     report.write(temp_sql_dir);
 
     match execute_sql_diff_upgrade_inner(
         executor,
         package_root,
+        manual_sql_files,
         temp_sql_dir,
         &diff_sql_path,
         &mut report,
@@ -1891,50 +1957,101 @@ async fn execute_sql_diff_upgrade(executor: &MySqlExecutor, package_root: &Path)
 async fn execute_sql_diff_upgrade_inner(
     executor: &MySqlExecutor,
     package_root: &Path,
+    manual_sql_files: &[PathBuf],
     temp_sql_dir: &Path,
     diff_sql_path: &Path,
     report: &mut MigrationReport,
 ) -> Result<()> {
-    // 迁移计划：manifest v1（bootstrap → 授权 → 逐库 Live Diff）或 legacy 固定清单
-    report.mark(temp_sql_dir, "resolving_migration_plan");
-    let migration_plan = resolve_migration_plan(package_root)?;
-    let diff_result = match &migration_plan {
-        MigrationPlan::Manifest(manifest) => {
-            report.mark(temp_sql_dir, "copying_schema_templates");
-            // manifest 路径：留档各库模板副本；bootstrap/授权独立于表差异执行
-            for schema in &manifest.schemas {
-                let source_path = package_root.join(&schema.path);
-                let new_sql_path = temp_sql_dir.join(format!("{}_new.sql", schema.database));
-                if new_sql_path.exists() {
-                    fs::remove_file(&new_sql_path)?;
-                }
-                fs::copy(&source_path, &new_sql_path).context(t!(
-                    "auto_upgrade_deploy.copy_sql_failed",
-                    src = source_path.display(),
-                    dst = new_sql_path.display()
-                ))?;
-                info!(
-                    database = %schema.database,
-                    path = %new_sql_path.display(),
-                    "📄 Copied schema template for database"
+    let diff_result = if !manual_sql_files.is_empty() {
+        report.mark(temp_sql_dir, "loading_manual_schema_files");
+        let parsed_files = parse_manual_schema_files(manual_sql_files)?;
+        let mut templates = Vec::with_capacity(parsed_files.len());
+        for (source_path, sql, template) in parsed_files {
+            let new_sql_path = temp_sql_dir.join(format!("{}_new.sql", template.database));
+            fs::write(&new_sql_path, &sql).with_context(|| {
+                format!(
+                    "Failed to copy manual schema SQL file {} to {}",
+                    source_path.display(),
+                    new_sql_path.display()
+                )
+            })?;
+            info!(
+                database = %template.database,
+                source = %source_path.display(),
+                target = %new_sql_path.display(),
+                tables = template.tables.len(),
+                "📄 Using manual schema SQL file as target template"
+            );
+            let has_create_database = template
+                .preamble_stmts
+                .iter()
+                .any(|statement| statement.to_ascii_uppercase().contains("CREATE DATABASE"));
+            if !has_create_database
+                && !executor
+                    .schema_exists(&template.database)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to check whether database `{}` exists",
+                            template.database
+                        )
+                    })?
+            {
+                anyhow::bail!(
+                    "Target database `{}` does not exist; create it first or include a CREATE DATABASE statement in {}",
+                    template.database,
+                    source_path.display()
                 );
             }
-            info!("📊 Manifest migration: bootstrap → permissions → per-database Live Diff...");
-            report.mark(temp_sql_dir, "running_manifest_migration");
-            let app_user = executor.app_user().unwrap_or_default();
-            client_core::mysql_manifest::run_manifest_migration(
-                executor,
-                manifest,
-                package_root,
-                app_user,
-            )
-            .await
-            .context(t!("auto_upgrade_deploy.generate_live_diff_failed"))?
+            templates.push(template);
         }
-        MigrationPlan::Legacy => {
-            info!("📊 Legacy migration: fixed schema list → per-database Live Diff...");
-            report.mark(temp_sql_dir, "running_legacy_live_diff");
-            legacy_live_diff(temp_sql_dir, executor, package_root).await?
+        report.mark(temp_sql_dir, "running_manual_live_diff");
+        info!("📊 Manual migration: per-database Live Diff using specified SQL file(s)...");
+        generate_live_schema_diff_multi(executor, &templates, "manual SQL file(s)")
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+    } else {
+        // 迁移计划：manifest v1（bootstrap → 授权 → 逐库 Live Diff）或 legacy 固定清单
+        report.mark(temp_sql_dir, "resolving_migration_plan");
+        let migration_plan = resolve_migration_plan(package_root)?;
+        match &migration_plan {
+            MigrationPlan::Manifest(manifest) => {
+                report.mark(temp_sql_dir, "copying_schema_templates");
+                // manifest 路径：留档各库模板副本；bootstrap/授权独立于表差异执行
+                for schema in &manifest.schemas {
+                    let source_path = package_root.join(&schema.path);
+                    let new_sql_path = temp_sql_dir.join(format!("{}_new.sql", schema.database));
+                    if new_sql_path.exists() {
+                        fs::remove_file(&new_sql_path)?;
+                    }
+                    fs::copy(&source_path, &new_sql_path).context(t!(
+                        "auto_upgrade_deploy.copy_sql_failed",
+                        src = source_path.display(),
+                        dst = new_sql_path.display()
+                    ))?;
+                    info!(
+                        database = %schema.database,
+                        path = %new_sql_path.display(),
+                        "📄 Copied schema template for database"
+                    );
+                }
+                info!("📊 Manifest migration: bootstrap → permissions → per-database Live Diff...");
+                report.mark(temp_sql_dir, "running_manifest_migration");
+                let app_user = executor.app_user().unwrap_or_default();
+                client_core::mysql_manifest::run_manifest_migration(
+                    executor,
+                    manifest,
+                    package_root,
+                    app_user,
+                )
+                .await
+                .context(t!("auto_upgrade_deploy.generate_live_diff_failed"))?
+            }
+            MigrationPlan::Legacy => {
+                info!("📊 Legacy migration: fixed schema list → per-database Live Diff...");
+                report.mark(temp_sql_dir, "running_legacy_live_diff");
+                legacy_live_diff(temp_sql_dir, executor, package_root).await?
+            }
         }
     };
 
@@ -2431,8 +2548,8 @@ pub async fn run_offline_deploy(
 mod tests {
     use super::{
         MigrationReport, OnlineEnvPreserve, SchemaVerificationReport, UpgradeStrategy,
-        added_table_names_from_diff, offline_package_channel, render_no_diff_note,
-        validate_offline_archive_sql,
+        added_table_names_from_diff, offline_package_channel, parse_manual_schema_files,
+        render_no_diff_note, validate_offline_archive_sql,
     };
     use anyhow::{Context, Result};
     use client_core::config::DockerChannel;
@@ -4116,7 +4233,8 @@ mod tests {
     #[test]
     fn migration_report_is_written_and_updated_at_each_stage() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut report = MigrationReport::new(Path::new("/tmp/package/docker"));
+        let manual = vec![Path::new("/tmp/manual.sql").to_path_buf()];
+        let mut report = MigrationReport::new(Path::new("/tmp/package/docker"), &manual);
         report.write(directory.path());
         let path = directory
             .path()
@@ -4124,6 +4242,11 @@ mod tests {
         let started: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(started["status"], "running");
         assert_eq!(started["stage"], "preparing");
+        assert_eq!(started["schema_source"], "manual_sql_files");
+        assert_eq!(
+            started["manual_sql_files"],
+            serde_json::json!(["/tmp/manual.sql"])
+        );
 
         report.mark(directory.path(), "live_diff_generated");
         report.finish(directory.path(), "succeeded", None);
@@ -4150,5 +4273,38 @@ mod tests {
         assert!(message.contains("agent_platform.calendar_event"));
         assert!(message.contains("agent_platform.user.local_id"));
         assert!(message.contains("migration_report.json"));
+    }
+
+    #[test]
+    fn manual_schema_files_parse_and_reject_duplicate_database() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let schema = "USE `agent_platform`;\nCREATE TABLE `t_demo` (`id` BIGINT NOT NULL, PRIMARY KEY (`id`));\n";
+        let first = directory.path().join("first.sql");
+        let second = directory.path().join("second.sql");
+        std::fs::write(&first, schema)?;
+        std::fs::write(&second, schema)?;
+
+        let parsed = parse_manual_schema_files(std::slice::from_ref(&first))?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].2.database, "agent_platform");
+        assert_eq!(parsed[0].2.tables.len(), 1);
+
+        let error = parse_manual_schema_files(&[first, second])
+            .err()
+            .context("duplicate database files must be rejected")?;
+        assert!(format!("{error:#}").contains("target the same database `agent_platform`"));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_schema_file_rejects_missing_use_statement() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("bad.sql");
+        std::fs::write(&path, "CREATE TABLE `t_demo` (`id` INT);\n")?;
+        let error = parse_manual_schema_files(&[path])
+            .err()
+            .context("manual SQL file without USE must be rejected")?;
+        assert!(format!("{error:#}").contains("USE statement"));
+        Ok(())
     }
 }

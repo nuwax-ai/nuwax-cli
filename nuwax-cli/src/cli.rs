@@ -107,6 +107,11 @@ pub enum AutoUpgradeDeployCommand {
     Status,
     /// Synchronize MySQL schema from the currently installed deployment package without redeploying
     SyncMysql {
+        /// Manually specify target schema SQL file (repeatable). Each file must contain
+        /// exactly one `USE <database>;` statement; when omitted, use the installed
+        /// package templates under docker/config.
+        #[arg(long = "sql-file", value_name = "PATH")]
+        sql_files: Vec<PathBuf>,
         /// Specify custom docker-compose config file path
         #[arg(
             long,
@@ -666,6 +671,10 @@ mod tests {
             "nuwax-cli",
             "auto-upgrade-deploy",
             "sync-mysql",
+            "--sql-file",
+            "docker/config/init_mysql.sql",
+            "--sql-file",
+            "docker/config/init_mysql_im.sql",
             "--config",
             "docker/custom-compose.yml",
             "-p",
@@ -673,9 +682,17 @@ mod tests {
         ]);
         match cli.command {
             Commands::AutoUpgradeDeploy(AutoUpgradeDeployCommand::SyncMysql {
+                sql_files,
                 config,
                 project,
             }) => {
+                assert_eq!(
+                    sql_files,
+                    vec![
+                        std::path::PathBuf::from("docker/config/init_mysql.sql"),
+                        std::path::PathBuf::from("docker/config/init_mysql_im.sql"),
+                    ]
+                );
                 assert_eq!(
                     config.as_deref(),
                     Some(std::path::Path::new("docker/custom-compose.yml"))
